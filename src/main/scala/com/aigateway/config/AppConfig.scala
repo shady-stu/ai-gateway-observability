@@ -1,9 +1,20 @@
 
 package com.aigateway.config
-
+import io.github.cdimascio.dotenv.Dotenv
 import com.typesafe.config.{Config, ConfigFactory}
 
 object AppConfig {
+
+  private val dotenv = Dotenv.configure()
+    .directory(".")
+    .ignoreIfMissing()
+    .load()
+
+  dotenv.entries().forEach { entry =>
+    if (!sys.env.contains(entry.getKey)) {
+      System.setProperty(entry.getKey, entry.getValue)
+    }
+  }
 
   private val config: Config =
     ConfigFactory.load().getConfig("app")

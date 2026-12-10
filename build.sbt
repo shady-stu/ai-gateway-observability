@@ -24,7 +24,7 @@ lazy val root = (project in file("."))
 
       // Configuration
       "com.typesafe" % "config" % "1.4.3",
-
+      "io.github.cdimascio" % "dotenv-java" % "3.2.0",
       // Testing
       "org.scalatest" %% "scalatest" % "3.2.19" % Test
     ),

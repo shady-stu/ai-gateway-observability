@@ -1,43 +1,33 @@
 
 package com.aigateway.producer
 
+import com.aigateway.config.AppConfig
+
 import org.apache.kafka.clients.producer.{
+  Callback,
   KafkaProducer,
   ProducerConfig,
   ProducerRecord,
   RecordMetadata
 }
 import org.apache.kafka.common.serialization.StringSerializer
-import org.apache.kafka.clients.producer.Callback
+
 import java.util.Properties
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 object GatewayProducer {
 
-  private val DefaultBootstrapServers = "localhost:29092"
-  private val DefaultTopic = "ai-gateway-logs"
-  private val DefaultEventsPerSecond = 50
-
   def main(args: Array[String]): Unit = {
 
-    val bootstrapServers =
-      sys.env.getOrElse("KAFKA_BOOTSTRAP_SERVERS", DefaultBootstrapServers)
+    // Load centralized application configuration.
+    val bootstrapServers = AppConfig.Kafka.bootstrapServers
+    val topic = AppConfig.Kafka.topic
+    val eventsPerSecond = AppConfig.Kafka.eventsPerSecond
 
-    val topic =
-      sys.env.getOrElse("KAFKA_TOPIC", DefaultTopic)
-
-    val eventsPerSecond =
-      sys.env.get("EVENTS_PER_SECOND")
-        .map(_.toInt)
-        .getOrElse(DefaultEventsPerSecond)
-
-    require(
-      eventsPerSecond >= 1 && eventsPerSecond <= 1000000,
-      "EVENTS_PER_SECOND must be between 1 and 1,000,000"
+    val producer = new KafkaProducer[String, String](
+      producerProperties()
     )
-
-    val producer = new KafkaProducer[String, String](producerProperties(bootstrapServers))
 
     val running = new AtomicBoolean(true)
     val shutdownComplete = new CountDownLatch(1)
@@ -60,6 +50,7 @@ object GatewayProducer {
 
     Runtime.getRuntime.addShutdownHook(shutdownHook)
 
+    // Calculate the interval between events.
     val intervalNanos = 1_000_000_000L / eventsPerSecond
 
     println("======================================")
@@ -75,16 +66,17 @@ object GatewayProducer {
     try {
       while (running.get()) {
 
+        // Generate a synthetic gateway event.
         val event = EventGenerator.nextEvent()
 
-        // tenantId is the Kafka partition key.
+        // Use tenantId as the Kafka partition key.
         val record = new ProducerRecord[String, String](
           topic,
           event.tenantId,
           event.toJson
         )
 
-
+        // Publish asynchronously.
         producer.send(
           record,
           new Callback {
@@ -92,6 +84,7 @@ object GatewayProducer {
                                        metadata: RecordMetadata,
                                        exception: Exception
                                      ): Unit = {
+
               if (exception != null) {
                 failedEvents.incrementAndGet()
 
@@ -105,7 +98,6 @@ object GatewayProducer {
           }
         )
 
-
         // Rate control.
         nextSendTime += intervalNanos
 
@@ -114,7 +106,7 @@ object GatewayProducer {
         if (remainingNanos > 0) {
           TimeUnit.NANOSECONDS.sleep(remainingNanos)
         } else {
-          // Avoid producing a burst if processing falls behind.
+          // Avoid generating a burst when the producer falls behind.
           nextSendTime = System.nanoTime()
         }
       }
@@ -136,17 +128,20 @@ object GatewayProducer {
       } finally {
         producer.close()
         shutdownComplete.countDown()
+
         println("Kafka producer closed.")
       }
     }
   }
 
-  private def producerProperties(bootstrapServers: String): Properties = {
+  // Build Kafka producer settings from AppConfig.
+  private def producerProperties(): Properties = {
+
     val properties = new Properties()
 
     properties.put(
       ProducerConfig.BOOTSTRAP_SERVERS_CONFIG,
-      bootstrapServers
+      AppConfig.Kafka.bootstrapServers
     )
 
     properties.put(
@@ -159,10 +154,25 @@ object GatewayProducer {
       classOf[StringSerializer].getName
     )
 
-    properties.put(ProducerConfig.ACKS_CONFIG, "all")
-    properties.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true")
-    properties.put(ProducerConfig.RETRIES_CONFIG, Int.MaxValue.toString)
-    properties.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, "5")
+    properties.put(
+      ProducerConfig.ACKS_CONFIG,
+      AppConfig.Kafka.acks
+    )
+
+    properties.put(
+      ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG,
+      AppConfig.Kafka.enableIdempotence.toString
+    )
+
+    properties.put(
+      ProducerConfig.RETRIES_CONFIG,
+      AppConfig.Kafka.retries.toString
+    )
+
+    properties.put(
+      ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION,
+      AppConfig.Kafka.maxInFlightRequests.toString
+    )
 
     properties
   }
