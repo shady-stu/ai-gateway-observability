@@ -11,42 +11,68 @@ object AppConfig {
   // Kafka Configuration
   object Kafka {
 
+    private val kafkaConfig = config.getConfig("kafka")
+
     val bootstrapServers: String =
-      config.getString("kafka.bootstrap-servers")
+      sys.env.getOrElse(
+        "KAFKA_BOOTSTRAP_SERVERS",
+        kafkaConfig.getString("bootstrap-servers")
+      )
 
     val topic: String =
-      config.getString("kafka.topic")
+      sys.env.getOrElse(
+        "KAFKA_TOPIC",
+        kafkaConfig.getString("topic")
+      )
 
     val consumerGroup: String =
-      config.getString("kafka.consumer-group")
+      kafkaConfig.getString("consumer-group")
+
+    val eventsPerSecond: Int =
+      sys.env.get("EVENTS_PER_SECOND")
+        .map(_.toInt)
+        .getOrElse(kafkaConfig.getInt("events-per-second"))
+
+    // Producer Settings
+    val acks: String = kafkaConfig.getString("acks")
+
+    val enableIdempotence: Boolean =
+      kafkaConfig.getBoolean("enable-idempotence")
+
+    val retries: Int =
+      kafkaConfig.getInt("retries")
+
+    val maxInFlightRequests: Int =
+      kafkaConfig.getInt("max-in-flight-requests")
+
+    require(
+      eventsPerSecond >= 1 && eventsPerSecond <= 1000000,
+      "EVENTS_PER_SECOND must be between 1 and 1,000,000"
+    )
   }
 
   // MongoDB Configuration
   object Mongo {
 
-    val uri: String =
-      config.getString("mongo.uri")
+    private val mongoConfig = config.getConfig("mongo")
 
-    val database: String =
-      config.getString("mongo.database")
+    val uri: String = mongoConfig.getString("uri")
+    val database: String = mongoConfig.getString("database")
 
     val rawLogsCollection: String =
-      config.getString("mongo.collections.raw-logs")
+      mongoConfig.getString("collections.raw-logs")
 
     val metricsCollection: String =
-      config.getString("mongo.collections.metrics")
+      mongoConfig.getString("collections.metrics")
   }
 
   // Spark Checkpoint Configuration
   object Checkpoints {
 
-    val basePath: String =
-      config.getString("checkpoints.base-path")
+    private val checkpointConfig = config.getConfig("checkpoints")
 
-    val gateway: String =
-      config.getString("checkpoints.gateway")
-
-    val analytics: String =
-      config.getString("checkpoints.analytics")
+    val basePath: String = checkpointConfig.getString("base-path")
+    val gateway: String = checkpointConfig.getString("gateway")
+    val analytics: String = checkpointConfig.getString("analytics")
   }
 }
