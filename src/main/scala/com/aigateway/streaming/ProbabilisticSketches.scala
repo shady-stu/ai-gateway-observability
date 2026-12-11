@@ -2,17 +2,12 @@
 package com.aigateway.streaming
 
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.functions._
-import org.apache.spark.util.sketch.CountMinSketch
 
 /**
- * Probabilistic analytics utilities for AI Gateway Observability.
+ * Public facade for probabilistic analytics.
  *
- * Supported algorithms:
- * 1. HyperLogLog++ (HLL++) - approximate distinct counting.
- * 2. Count-Min Sketch (CMS) - approximate frequency estimation.
- *
- * Candidate discovery is handled separately using Spark's freqItems.
+ * HLL++ and CMS are implemented in separate components, while callers keep
+ * using this object as the stable entry point.
  */
 object ProbabilisticSketches {
 
@@ -27,233 +22,81 @@ object ProbabilisticSketches {
     val CmsConfidence: Double = 0.99
     val CmsSeed: Int = 42
 
-    val CandidateSupport: Double = 0.01
+    val CandidatePoolSize: Int = 100
+    val MaxItemsTracked: Int = 1000
+    val TopN: Int = 10
+
+    val WindowDuration: String = "1 minute"
+    val WatermarkDelay: String = "2 minutes"
   }
 
   // ------------------------------------------------------------
-  // Result model
-  // ------------------------------------------------------------
-
-  final case class FrequencyEstimate(
-      value: String,
-      estimatedCount: Long
-  )
-
-  // ------------------------------------------------------------
-  // 1. HyperLogLog++
+  // 1. HLL++: Client Uniqueness
   // ------------------------------------------------------------
 
   /**
-   * Estimates the number of distinct non-null values in a column.
-   *
-   * Example:
-   * estimateDistinctCount(df, "client_id")
+   * Estimates unique clients for each one-minute window,
+   * tenant, and model.
    */
-  def estimateDistinctCount(
-      df: DataFrame,
-      columnName: String,
+  def buildClientUniqueness(
+      events: DataFrame,
       relativeError: Double = Defaults.HllRelativeError
-  ): Long = {
-
-    requireColumn(df, columnName)
-
-    require(
-      relativeError > 0.0 && relativeError < 1.0,
-      "HLL relativeError must be between 0 and 1"
+  ): DataFrame = {
+    HllClientAnalytics.buildClientUniqueness(
+      events,
+      relativeError
     )
-
-    val result = df
-      .agg(
-        approx_count_distinct(
-          col(columnName),
-          relativeError
-        ).as("estimated_distinct")
-      )
-      .first()
-
-    result.getLong(0)
   }
 
   // ------------------------------------------------------------
-  // 2. Count-Min Sketch
+  // 2. CMS: Frequency Analytics
   // ------------------------------------------------------------
 
   /**
-   * Builds a distributed Count-Min Sketch for a string column.
+   * CMS frequency analytics for each one-minute window and tenant:
    *
-   * Spark performs the aggregation across partitions.
+   * - Model request frequencies.
+   * - Endpoint request frequencies.
    *
-   * Example:
-   * val sketch = buildCountMinSketch(df, "model")
+   * Candidate discovery uses approx_top_k.
+   * CMS estimates are used to rank discovered candidates
+   * and produce Top-N results.
    */
-  def buildCountMinSketch(
-      df: DataFrame,
-      columnName: String,
+  def buildFrequencySketches(
+      events: DataFrame,
       epsilon: Double = Defaults.CmsEpsilon,
       confidence: Double = Defaults.CmsConfidence,
-      seed: Int = Defaults.CmsSeed
-  ): CountMinSketch = {
-
-    requireColumn(df, columnName)
-
-    require(
-      epsilon > 0.0 && epsilon < 1.0,
-      "CMS epsilon must be between 0 and 1"
-    )
-
-    require(
-      confidence > 0.0 && confidence < 1.0,
-      "CMS confidence must be between 0 and 1"
-    )
-
-    val normalizedDf = df
-      .select(
-        col(columnName)
-          .cast("string")
-          .as(columnName)
-      )
-      .filter(col(columnName).isNotNull)
-
-    normalizedDf.stat.countMinSketch(
-      col(columnName),
+      seed: Int = Defaults.CmsSeed,
+      candidatePoolSize: Int = Defaults.CandidatePoolSize,
+      maxItemsTracked: Int = Defaults.MaxItemsTracked,
+      topN: Int = Defaults.TopN
+  ): DataFrame = {
+    FrequencyAnalytics.buildFrequencySketches(
+      events,
       epsilon,
       confidence,
-      seed
+      seed,
+      candidatePoolSize,
+      maxItemsTracked,
+      topN
     )
   }
 
+  // ------------------------------------------------------------
+  // 3. CMS: Frequency Estimation
+  // ------------------------------------------------------------
+
   /**
-   * Estimates the frequency of one known candidate.
-   *
-   * CMS estimates are upper bounds on the true frequency.
+   * Estimates the frequency of a known value
+   * using a serialized CMS sketch.
    */
   def estimateFrequency(
-      sketch: CountMinSketch,
-      value: String
+      cmsBytes: Array[Byte],
+      value: AnyRef
   ): Long = {
-
-    require(sketch != null, "CMS sketch cannot be null")
-    require(value != null, "Candidate value cannot be null")
-
-    sketch.estimateCount(value)
-  }
-
-  /**
-   * Estimates frequencies for a collection of candidates.
-   *
-   * CMS does not discover candidate names by itself.
-   * Candidates must be supplied separately.
-   */
- 
-def estimateCandidates(
-    sketch: CountMinSketch,
-    candidates: Iterable[String]
-): Seq[FrequencyEstimate] = {
-
-  require(sketch != null, "CMS sketch cannot be null")
-
-  candidates
-    .filter((candidate: String) => candidate != null)
-    .toSet
-    .toSeq
-    .map((candidate: String) =>
-      FrequencyEstimate(
-        value = candidate,
-        estimatedCount = sketch.estimateCount(candidate)
-      )
-    )
-    .sortBy((result: FrequencyEstimate) => -result.estimatedCount)
-}
-
-
-  // ------------------------------------------------------------
-  // 3. Candidate discovery
-  // ------------------------------------------------------------
-
-  /**
-   * Finds approximate frequent candidates using Spark's freqItems.
-   *
-   * These candidates can then be queried against the CMS.
-   *
-   * Note:
-   * freqItems is a candidate-discovery mechanism, not the CMS itself.
-   */
- 
-def discoverCandidates(
-      df: DataFrame,
-      columnName: String,
-      support: Double = Defaults.CandidateSupport
-  ): Seq[String] = {
-
-    requireColumn(df, columnName)
-
-    require(
-      support > 0.0 && support <= 1.0,
-      "Candidate support must be between 0 and 1"
-    )
-
-    val normalizedDf = df
-      .select(
-        col(columnName)
-          .cast("string")
-          .as(columnName)
-      )
-      .filter(col(columnName).isNotNull)
-
-    val resultColumn = s"${columnName}_freqItems"
-
-    val result = normalizedDf
-      .stat
-      .freqItems(Array(columnName), support)
-      .first()
-
- 
-    val rawCandidates =
-      Option(result.getAs[scala.collection.Seq[String]](resultColumn))
-        .getOrElse(scala.collection.Seq.empty)
-
-    rawCandidates
-      .filter((candidate: String) => candidate != null)
-      .distinct
-      .toSeq
-  }
-
-  // ------------------------------------------------------------
-  // 4. Sketch information
-  // ------------------------------------------------------------
-
-  def describe(sketch: CountMinSketch): Map[String, Any] = {
-
-    require(sketch != null, "CMS sketch cannot be null")
-
-    Map(
-      "totalCount" -> sketch.totalCount(),
-      "relativeError" -> sketch.relativeError(),
-      "confidence" -> sketch.confidence(),
-      "depth" -> sketch.depth(),
-      "width" -> sketch.width()
-    )
-  }
-
-  // ------------------------------------------------------------
-  // Internal validation
-  // ------------------------------------------------------------
-
-  private def requireColumn(
-      df: DataFrame,
-      columnName: String
-  ): Unit = {
-
-    require(df != null, "DataFrame cannot be null")
-
-    require(
-      columnName != null && columnName.trim.nonEmpty,
-      "Column name cannot be empty"
-    )
-
-    require(
-      df.columns.contains(columnName),
-      s"Column '$columnName' does not exist in DataFrame"
+    FrequencyAnalytics.estimateFrequency(
+      cmsBytes,
+      value
     )
   }
 }
