@@ -1,9 +1,7 @@
 package com.aigateway.sink
 
 import com.aigateway.config.AppConfig
-import com.mongodb.MongoBulkWriteException
-import com.mongodb.bulk.BulkWriteResult
-import com.mongodb.client.{MongoClient, MongoClients, MongoDatabase}
+import com.mongodb.client.{MongoClient, MongoClients}
 import com.mongodb.client.model.{
   BulkWriteOptions,
   Filters,
@@ -15,58 +13,125 @@ import org.bson.Document
 
 import scala.jdk.CollectionConverters._
 
+/**
+ * Shared MongoDB Atlas client and idempotent bulk-upsert operations.
+ *
+ * Used by:
+ * - MetricsSink.scala  -> minute_usage_metrics
+ * - RawLogsSink.scala  -> raw_request_logs
+ *
+ * Both sinks use deterministic document IDs to ensure
+ * idempotent writes during Spark batch retries.
+ */
 object MongoClientFactory {
 
-  private lazy val client: MongoClient =
-    MongoClients.create(AppConfig.Mongo.uri)
+  // --------------------------------------------------
+  // MongoDB Atlas Configuration
+  // --------------------------------------------------
 
-  private lazy val database: MongoDatabase =
+  private val atlasUri = AppConfig.Mongo.uri
+
+  require(
+    atlasUri != null &&
+      atlasUri.startsWith("mongodb+srv://"),
+    "MONGO_URI must be a valid MongoDB Atlas SRV connection string"
+  )
+
+  // --------------------------------------------------
+  // Shared MongoDB Client
+  // --------------------------------------------------
+
+  private lazy val client: MongoClient =
+    MongoClients.create(atlasUri)
+
+  private lazy val database =
     client.getDatabase(AppConfig.Mongo.database)
 
-  private val upsertOptions: ReplaceOptions =
+  // --------------------------------------------------
+  // Bulk Write Configuration
+  // --------------------------------------------------
+
+  private val replaceOptions =
     new ReplaceOptions().upsert(true)
 
-  private val unorderedBulkOptions: BulkWriteOptions =
+  private val bulkWriteOptions =
     new BulkWriteOptions().ordered(false)
 
+  // --------------------------------------------------
+  // Bulk Upsert Operation
+  // --------------------------------------------------
 
+  /**
+   * Inserts or replaces MongoDB documents using their
+   * deterministic _id values.
+   *
+   * Existing documents are replaced.
+   * Missing documents are inserted.
+   *
+   * Unordered bulk writes allow MongoDB to execute
+   * independent operations without preserving their order.
+   *
+   * @param collectionName target MongoDB collection
+   * @param docs documents containing deterministic _id values
+   */
   def bulkUpsert(
-                  db: MongoDatabase,
-                  collectionName: String,
-                  docs: Seq[Document],
-                  batchSize: Int
-                ): Seq[BulkWriteResult] = {
+    collectionName: String,
+    docs: Seq[Document]
+  ): Unit = {
 
-    require(batchSize > 0, "batchSize must be greater than 0")
-    if (docs.isEmpty) return Seq.empty
+    require(
+      collectionName != null &&
+        collectionName.trim.nonEmpty,
+      "collectionName must not be empty"
+    )
 
-    val collection = db.getCollection(collectionName, classOf[Document])
+    if (docs.nonEmpty) {
 
-    docs.grouped(batchSize).map { batch =>
-      val operations = new java.util.ArrayList[WriteModel[Document]](batch.size)
+      val operations =
+        new java.util.ArrayList[WriteModel[Document]](docs.size)
 
-      batch.foreach { doc =>
+      docs.foreach { doc =>
+
+        require(
+          doc != null,
+          s"Null MongoDB document found in $collectionName"
+        )
+
         val id = doc.get("_id")
-        require(id != null, s"Missing _id in $collectionName")
+
+        require(
+          id != null,
+          s"Every MongoDB document must have a deterministic _id: $collectionName"
+        )
 
         operations.add(
           new ReplaceOneModel[Document](
             Filters.eq("_id", id),
             doc,
-            upsertOptions
+            replaceOptions
           )
         )
       }
 
-      collection.bulkWrite(operations, unorderedBulkOptions)
-    }.toSeq
+      database
+        .getCollection(collectionName, classOf[Document])
+        .bulkWrite(
+          operations,
+          bulkWriteOptions
+        )
+    }
   }
 
-  def bulkUpsert(
-                  collectionName: String,
-                  docs: Seq[Document],
-                  batchSize: Int = 1000
-                ): Seq[BulkWriteResult] =
-    bulkUpsert(database, collectionName, docs, batchSize)
+  // --------------------------------------------------
+  // Resource Management
+  // --------------------------------------------------
 
-}
+  /**
+   * Closes the shared MongoDB client.
+   *
+   * Should be called during application shutdown,
+   * not after every Spark micro-batch or partition.
+   */
+  def close(): Unit = {
+    client.close()
+  }

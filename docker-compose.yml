@@ -52,6 +52,8 @@ services:
     image: apache/spark:4.3.0-scala2.13-java21-ubuntu
     container_name: spark-master
     hostname: spark-master
+    env_file:
+      - .env
 
     command:
       - /opt/spark/bin/spark-class
