@@ -72,12 +72,12 @@ object MongoClientFactory {
    * independent operations without preserving their order.
    *
    * @param collectionName target MongoDB collection
-   * @param docs documents containing deterministic _id values
+   * @param docs           documents containing deterministic _id values
    */
   def bulkUpsert(
-    collectionName: String,
-    docs: Seq[Document]
-  ): Unit = {
+                  collectionName: String,
+                  docs: Seq[Document]
+                ): Unit = {
 
     require(
       collectionName != null &&
@@ -135,3 +135,4 @@ object MongoClientFactory {
   def close(): Unit = {
     client.close()
   }
+}
