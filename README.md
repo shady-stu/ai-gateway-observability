@@ -225,6 +225,15 @@ Processed data is written to MongoDB Atlas (`raw_request_logs` and
 `minute_usage_metrics` in the configured database). Kafka data and Spark
 checkpoints persist in the `kafka_data` and `spark-checkpoints` named volumes.
 
+On first database access, `MongoClientFactory` also ensures the query indexes
+for the analytics access patterns (in addition to the `_id` indexes used by
+the bulk upserts). Creation is idempotent — a no-op after the first startup:
+
+| Collection | Index | Serves |
+|---|---|---|
+| `raw_request_logs` | `{tenantId: 1, timestamp: -1}` | Latest logs per tenant |
+| `minute_usage_metrics` | `{tenant_id: 1, model: 1, window_start: -1}` | Per-tenant/model metrics over time windows |
+
 Verify while it runs (in a second terminal):
 
 ```bash

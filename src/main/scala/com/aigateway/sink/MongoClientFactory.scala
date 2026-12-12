@@ -1,10 +1,11 @@
 package com.aigateway.sink
 
 import com.aigateway.config.AppConfig
-import com.mongodb.client.{MongoClient, MongoClients}
+import com.mongodb.client.{MongoClient, MongoClients, MongoDatabase}
 import com.mongodb.client.model.{
   BulkWriteOptions,
   Filters,
+  Indexes,
   ReplaceOneModel,
   ReplaceOptions,
   WriteModel
@@ -44,8 +45,37 @@ object MongoClientFactory {
   private lazy val client: MongoClient =
     MongoClients.create(atlasUri)
 
-  private lazy val database =
-    client.getDatabase(AppConfig.Mongo.database)
+  private lazy val database = {
+    val db = client.getDatabase(AppConfig.Mongo.database)
+    ensureIndexes(db)
+    db
+  }
+
+  /**
+   * Query indexes for the analytics access patterns (the deterministic
+   * _id indexes already serve the bulk upserts):
+   *  - raw_request_logs: latest logs per tenant.
+   *  - minute_usage_metrics: per tenant+model metrics over time windows.
+   * createIndex is idempotent, so this is a no-op after the first startup.
+   */
+  private def ensureIndexes(db: MongoDatabase): Unit = {
+    db.getCollection(AppConfig.Mongo.rawLogsCollection)
+      .createIndex(
+        Indexes.compoundIndex(
+          Indexes.ascending("tenantId"),
+          Indexes.descending("timestamp")
+        )
+      )
+
+    db.getCollection(AppConfig.Mongo.metricsCollection)
+      .createIndex(
+        Indexes.compoundIndex(
+          Indexes.ascending("tenant_id"),
+          Indexes.ascending("model"),
+          Indexes.descending("window_start")
+        )
+      )
+  }
 
   // --------------------------------------------------
   // Bulk Write Configuration
