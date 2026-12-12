@@ -33,6 +33,11 @@ services:
 
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
 
+      # Persist broker data (incl. KRaft metadata) on the kafka_data volume.
+      # Without this the image defaults to /tmp/kafka-logs in the container
+      # layer and all topics/data are lost whenever the container is recreated.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+
     volumes:
       - kafka_data:/var/lib/kafka/data
 
@@ -45,6 +50,32 @@ services:
       timeout: 10s
       retries: 10
       start_period: 20s
+
+
+  # One-shot: create the gateway topic (broker has auto-create disabled)
+  topic-init:
+    image: apache/kafka:4.4.0
+    container_name: kafka-topic-init
+
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+    entrypoint: ["/opt/kafka/bin/kafka-topics.sh"]
+    command:
+      - "--bootstrap-server"
+      - "kafka:9092"
+      - "--create"
+      - "--if-not-exists"
+      - "--topic"
+      - "${KAFKA_TOPIC:-ai-gateway-events}"
+      - "--partitions"
+      - "${KAFKA_TOPIC_PARTITIONS:-3}"
+      - "--replication-factor"
+      - "${KAFKA_TOPIC_REPLICATION_FACTOR:-1}"
+
+    networks:
+      - gateway-network
 
 
   # Spark Master
@@ -69,6 +100,15 @@ services:
     networks:
       - gateway-network
 
+    # NOTE: the Spark RPC port 7077 binds to the container IP only (127.0.0.1 refuses),
+    # while the Master UI binds 0.0.0.0:8080 and is started after the RPC service.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8080/ >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
 
   # Spark Worker
   spark-worker:
@@ -82,14 +122,17 @@ services:
       - spark://spark-master:7077
 
     depends_on:
-      - spark-master
-      - kafka
+      spark-master:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
 
     ports:
       - "8081:8081"
 
     volumes:
       - ./:/opt/app
+      - spark-checkpoints:/opt/app/checkpoints
 
     environment:
       SPARK_WORKER_CORES: 2
@@ -100,8 +143,93 @@ services:
       - gateway-network
 
 
+  # Structured Streaming application (submitted to the Spark cluster)
+  streaming-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-gateway-observability:latest
+    container_name: streaming-app
+    hostname: streaming-app
+
+    env_file:
+      - .env
+
+    # Containers must use the INTERNAL listener advertised name, not localhost.
+    # Checkpoints live on the shared persistent volume at an absolute path so the
+    # driver (this container) and executors (spark-worker) resolve them identically.
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CHECKPOINTS_BASE_PATH: /opt/app/checkpoints
+
+    volumes:
+      - spark-checkpoints:/opt/app/checkpoints
+
+    depends_on:
+      topic-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_healthy
+
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - spark://spark-master:7077
+      - --conf
+      - spark.driver.host=streaming-app
+      - --class
+      - com.aigateway.streaming.GatewayStreamingApp
+      - /opt/jobs/ai-gateway-observability.jar
+
+    networks:
+      - gateway-network
+
+    # Spark UI listening means the driver is up and accepting queries.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:4040/ >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 20s
+
+
+  # Synthetic event producer (existing GatewayProducer main, 100 events/sec)
+  producer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-gateway-observability:latest
+    container_name: gateway-producer
+
+    env_file:
+      - .env
+
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      EVENTS_PER_SECOND: "100"
+
+    depends_on:
+      topic-init:
+        condition: service_completed_successfully
+      streaming-app:
+        condition: service_healthy
+
+    # Producer is a plain Kafka client (no SparkSession): run it with plain java.
+    # kafka-clients are bundled in the assembly JAR (the Spark image ships none);
+    # scala-library comes from the Spark image jars (excluded from the assembly).
+    command:
+      - java
+      - -cp
+      - /opt/spark/jars/*:/opt/jobs/ai-gateway-observability.jar
+      - com.aigateway.producer.GatewayProducer
+
+    networks:
+      - gateway-network
+
+
 volumes:
   kafka_data:
+  spark-checkpoints:
 
 networks:
   gateway-network:

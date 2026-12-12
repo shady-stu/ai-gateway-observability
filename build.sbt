@@ -15,7 +15,10 @@ lazy val root = (project in file("."))
       "org.apache.spark" %% "spark-core" % sparkVersion % Provided,
       "org.apache.spark" %% "spark-sql" % sparkVersion % Provided,
 
-      // Spark Structured Streaming - Kafka
+      // Spark Structured Streaming - Kafka.
+      // Compile scope on purpose: the apache/spark:4.3.0 image ships NO Kafka jars
+      // in /opt/spark/jars (verified), so the assembly must bundle them
+      // (spark-sql-kafka + kafka-clients). spark-core/sql stay Provided.
       "org.apache.spark" %% "spark-sql-kafka-0-10" % sparkVersion,
 
       // MongoDB Spark Connector
@@ -42,6 +45,13 @@ lazy val root = (project in file("."))
     // Assembly configuration
     assembly / assemblyJarName :=
       "ai-gateway-observability.jar",
+
+    assembly / mainClass :=
+      Some("com.aigateway.streaming.GatewayStreamingApp"),
+
+    // scala-library is shipped with the Spark runtime; do not duplicate it in the fat JAR.
+    assembly / assemblyOption :=
+      (assembly / assemblyOption).value.withIncludeScala(false),
 
     assembly / assemblyMergeStrategy := {
       case PathList("META-INF", "services", _*) =>
