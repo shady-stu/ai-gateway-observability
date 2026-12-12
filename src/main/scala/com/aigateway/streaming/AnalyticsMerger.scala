@@ -76,6 +76,7 @@ object AnalyticsMerger {
 
         sum(inputTokensCol.cast("long")).as("total_input_tokens"),
         sum(outputTokensCol.cast("long")).as("total_output_tokens"),
+        sum(col("estimated_cost_usd")).as("total_cost"),
 
         round(avg(latencyCol), 2).as("avg_latency_ms"),
         max(latencyCol).as("max_latency_ms")
@@ -102,6 +103,7 @@ object AnalyticsMerger {
           col("total_input_tokens") +
             col("total_output_tokens")
           ).as("total_tokens"),
+        col("total_cost"),
         col("avg_latency_ms"),
         col("max_latency_ms")
       )
@@ -116,14 +118,7 @@ object AnalyticsMerger {
              frequencyMetrics: DataFrame
            ): DataFrame = {
 
-    // NOTE (Phase 5): Spark rejects stream-stream outer joins (FullOuter and
-    // LeftOuter tested) between streaming aggregations without a watermark and
-    // range condition on the join keys (AnalysisException at query start).
-    // Exact, HLL and CMS branches are built from the same normalized events
-    // with the same grouping keys, so all three branches contain exactly the
-    // same (window, tenant, model) groups: an inner join produces the same
-    // rows as the original full_outer joins. The na.fill defaults below are
-    // kept for safety.
+
     exactMetrics
       .join(hllClientMetrics, JoinKeys, "inner")
       .join(frequencyMetrics, JoinKeys, "inner")
@@ -143,7 +138,7 @@ object AnalyticsMerger {
       )
       .na.fill(
         0.0,
-        Seq("error_rate", "avg_latency_ms")
+        Seq("error_rate", "avg_latency_ms", "total_cost")
       )
       .na.fill(
         0L,
