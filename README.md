@@ -198,3 +198,44 @@ The primary objectives are to:
 This project demonstrates an end-to-end distributed observability pipeline for AI gateway infrastructure.
 
 By combining event-driven ingestion, distributed stream processing, probabilistic analytics, and replicated persistence, the platform provides a practical demonstration of Big Data engineering principles and the architectural challenges involved in processing continuous, high-volume data streams.
+
+## 11. Running the Full Pipeline (Docker Compose)
+
+Prerequisites: Docker with Compose v2, and a `.env` file in the project root
+(copy `.env.example` and fill in your MongoDB Atlas values — never commit `.env`).
+
+Start everything with a single command:
+
+```bash
+docker compose up --build
+```
+
+This builds the application assembly JAR (`ai-gateway-observability.jar`) in a
+multi-stage Dockerfile based on the Spark 4.3.0 / Java 21 runtime image, then starts:
+
+1. `kafka` — single-node KRaft broker (host port 29092);
+2. `topic-init` — one-shot job that creates the `ai-gateway-events` topic
+   (the broker has topic auto-creation disabled) and exits;
+3. `spark-master` / `spark-worker` — Spark cluster daemons;
+4. `streaming-app` — submits `GatewayStreamingApp` to the cluster
+   (Spark UI inside the container on port 4040);
+5. `producer` — the existing `GatewayProducer`, publishing 100 events/sec.
+
+Processed data is written to MongoDB Atlas (`raw_request_logs` and
+`minute_usage_metrics` in the configured database). Kafka data and Spark
+checkpoints persist in the `kafka_data` and `spark-checkpoints` named volumes.
+
+Verify while it runs (in a second terminal):
+
+```bash
+docker compose ps
+docker compose logs -f streaming-app producer
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server kafka:9092 --describe --topic ai-gateway-events
+```
+
+Stop the stack with Ctrl+C, then remove containers/networks with:
+
+```bash
+docker compose down        # add -v to also delete Kafka data and Spark checkpoints
+```

@@ -116,9 +116,17 @@ object AnalyticsMerger {
              frequencyMetrics: DataFrame
            ): DataFrame = {
 
+    // NOTE (Phase 5): Spark rejects stream-stream outer joins (FullOuter and
+    // LeftOuter tested) between streaming aggregations without a watermark and
+    // range condition on the join keys (AnalysisException at query start).
+    // Exact, HLL and CMS branches are built from the same normalized events
+    // with the same grouping keys, so all three branches contain exactly the
+    // same (window, tenant, model) groups: an inner join produces the same
+    // rows as the original full_outer joins. The na.fill defaults below are
+    // kept for safety.
     exactMetrics
-      .join(hllClientMetrics, JoinKeys, "full_outer")
-      .join(frequencyMetrics, JoinKeys, "full_outer")
+      .join(hllClientMetrics, JoinKeys, "inner")
+      .join(frequencyMetrics, JoinKeys, "inner")
       .na.fill(
         0L,
         Seq(
