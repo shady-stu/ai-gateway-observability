@@ -40,11 +40,13 @@ object ProbabilisticSketches {
    */
   def buildClientUniqueness(
       events: DataFrame,
-      relativeError: Double = Defaults.HllRelativeError
+      relativeError: Double = Defaults.HllRelativeError,
+      alreadyWatermarked: Boolean = false
   ): DataFrame = {
     HllClientAnalytics.buildClientUniqueness(
       events,
-      relativeError
+      relativeError,
+      alreadyWatermarked
     )
   }
 
@@ -69,7 +71,8 @@ object ProbabilisticSketches {
       seed: Int = Defaults.CmsSeed,
       candidatePoolSize: Int = Defaults.CandidatePoolSize,
       maxItemsTracked: Int = Defaults.MaxItemsTracked,
-      topN: Int = Defaults.TopN
+      topN: Int = Defaults.TopN,
+      alreadyWatermarked: Boolean = false
   ): DataFrame = {
     FrequencyAnalytics.buildFrequencySketches(
       events,
@@ -78,7 +81,8 @@ object ProbabilisticSketches {
       seed,
       candidatePoolSize,
       maxItemsTracked,
-      topN
+      topN,
+      alreadyWatermarked
     )
   }
 

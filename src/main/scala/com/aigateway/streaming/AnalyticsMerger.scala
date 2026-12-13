@@ -21,19 +21,43 @@ object AnalyticsMerger {
    * Builds all three analytics branches from the same events.
    */
   def mergeFromEvents(events: DataFrame): DataFrame = {
-    val exact = buildExactMetrics(events)
-    val hll = ProbabilisticSketches.buildClientUniqueness(events)
-    val cms = ProbabilisticSketches.buildFrequencySketches(events)
+    // Deduplicate once, before the branch split, so exact, HLL and CMS all
+    // see exactly the same population. Stream A does not use this path.
+    // The single upstream watermark is threaded to the branches via
+    // alreadyWatermarked=true: Spark 4.3 disallows redefining a watermark
+    // downstream of a stateful operator (the dedup), so branches must not
+    // apply their own watermark again on this lineage.
+    val deduplicated = deduplicateByRequestId(events)
+    val exact = buildExactMetrics(deduplicated, alreadyWatermarked = true)
+    val hll = ProbabilisticSketches.buildClientUniqueness(
+      deduplicated, alreadyWatermarked = true)
+    val cms = ProbabilisticSketches.buildFrequencySketches(
+      deduplicated, alreadyWatermarked = true)
 
     merge(exact, hll, cms)
+  }
+
+
+  private def deduplicateByRequestId(events: DataFrame): DataFrame = {
+    val normalized = SketchInputNormalizer.normalizeEvents(events)
+    val watermarked = SketchInputNormalizer.applyWatermark(normalized)
+    watermarked.dropDuplicates(Seq("requestId", "_sketch_event_time"))
   }
 
   /**
    * Exact metrics per tenant, model, and minute.
    */
-  def buildExactMetrics(events: DataFrame): DataFrame = {
-    val normalized = SketchInputNormalizer.normalizeEvents(events)
-    val watermarked = SketchInputNormalizer.applyWatermark(normalized)
+  def buildExactMetrics(
+      events: DataFrame,
+      alreadyWatermarked: Boolean = false
+  ): DataFrame = {
+    // alreadyWatermarked inputs arrive normalized + watermarked + deduped
+    // from mergeFromEvents; re-normalizing would recreate _sketch_event_time
+    // as a new attribute and orphan the upstream watermark.
+    val watermarked =
+      if (alreadyWatermarked) events
+      else SketchInputNormalizer.applyWatermark(
+        SketchInputNormalizer.normalizeEvents(events))
 
     val inputTokensCol =
       if (watermarked.columns.contains("inputTokens")) col("inputTokens")

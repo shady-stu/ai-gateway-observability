@@ -15,7 +15,8 @@ private[streaming] object HllClientAnalytics {
 
   def buildClientUniqueness(
       events: DataFrame,
-      relativeError: Double
+      relativeError: Double,
+      alreadyWatermarked: Boolean = false
   ): DataFrame = {
     require(events != null, "Events DataFrame cannot be null")
     require(
@@ -23,8 +24,10 @@ private[streaming] object HllClientAnalytics {
       "HLL relative error must be between 0 and 1"
     )
 
-    val normalized = SketchInputNormalizer.normalizeEvents(events)
-    val watermarked = SketchInputNormalizer.applyWatermark(normalized)
+    val watermarked =
+      if (alreadyWatermarked) events
+      else SketchInputNormalizer.applyWatermark(
+        SketchInputNormalizer.normalizeEvents(events))
 
     val aggregated = watermarked
       .groupBy(

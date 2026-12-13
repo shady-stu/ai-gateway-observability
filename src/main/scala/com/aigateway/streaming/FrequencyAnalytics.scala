@@ -29,7 +29,8 @@ private[streaming] object FrequencyAnalytics {
                               seed: Int,
                               candidatePoolSize: Int,
                               maxItemsTracked: Int,
-                              topN: Int
+                              topN: Int,
+                              alreadyWatermarked: Boolean = false
                             ): DataFrame = {
 
     require(events != null, "Events DataFrame cannot be null")
@@ -42,8 +43,10 @@ private[streaming] object FrequencyAnalytics {
       topN
     )
 
-    val normalized = SketchInputNormalizer.normalizeEvents(events)
-    val watermarked = SketchInputNormalizer.applyWatermark(normalized)
+    val watermarked =
+      if (alreadyWatermarked) events
+      else SketchInputNormalizer.applyWatermark(
+        SketchInputNormalizer.normalizeEvents(events))
 
     val aggregated = aggregate(
       watermarked,
