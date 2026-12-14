@@ -1,15 +1,15 @@
-# Benchmark Audit & Results — Exact Aggregation vs HLL++ / Count-Min Sketch
+# Benchmark Audit & Results — Exact Aggregation vs Probabilistic Sketches
 
 ## Executive summary
 
 This document audits and upgrades the standalone benchmark in `benchmark/load-test.cjs`. The audit found that the original per-event `process.hrtime.bigint()` timing materially distorted nanosecond-scale costs, CMS accuracy was reported only where Top-1 already matched, memory units were not comparable, and the amortized cost used a hardcoded average group size. After fixing the methodology, the conclusions are more nuanced than "sketches are faster":
 
 - **Accuracy (validated):** HLL error at realistic cardinality is mean ≈2.3–2.7% (p95 ≈6%) in both this harness and the real Spark pipeline, consistent with the configured 5% relative-error target (RSE, not mean absolute error — see §5).
-- **CPU (reversed vs the first run):** with batch timing, exact updates are *cheaper* per event than sketch updates in JS (baseline: 114 vs 277 ns/event median). The sketch advantage is **bounded memory**, not CPU, at these scales.
-- **CMS endpoint domains:** for 2–100 known endpoints, exact counters are exact, faster, and smaller. At 1,000 endpoints, CMS Top-1 ranking still agrees with exact, but frequency estimates for low-count tail items are massively overestimated (mean +170%). CMS is justified only for heavy-hitter estimation over large/unknown domains — not for a two-endpoint domain.
+- **CPU (reversed vs the first run):** with batch timing, exact updates are *cheaper* per event than sketch updates in JS under both controlled string workloads (cached strings: 103.3 vs 215.5 ns/event median; fresh strings: 196.1 vs 297.6 — §6.1). The sketch advantage is **bounded memory**, not CPU, at these scales. (JS classic HLL in this harness; Spark's estimator is HLL++ — §5.)
+- **CMS endpoint domains:** for 2–100 known endpoints, exact counters are exact, faster, and smaller. At 1,000 endpoints, CMS Top-1 ranking still agrees with exact, but frequency estimates for low-count tail items are massively overestimated (mean +170%). CMS is justified only for heavy-hitter estimation over large/unknown domains — not for this gateway's known four-endpoint domain (§5.3).
 - **Memory:** sketch state is fixed (HLL 512 B/group; CMS 10,880 B/group theoretical, 11,276 B/group measured serialized in Spark). Exact state grows with distinct count (47,502 entries/group at K=50,000 vs 512 B HLL). Heap-delta measurement in this harness was inconclusive (see §7) and no heap-savings claim is made from it.
 
-**Hybrid recommendation (validated direction):** exact counters for request/error counts and financial cost (already exact in the pipeline); HLL++ for unique clients; exact counters for small known endpoint domains; CMS + `approx_top_k` candidates only when the endpoint domain is large or unknown, trusting only heavy-hitter estimates.
+**Hybrid recommendation (validated direction):** exact counters for request/error counts and financial cost (already exact in the pipeline); Spark HLL++ for unique clients (classic HLL in this JS harness); exact counters for small known endpoint domains; CMS + `approx_top_k` candidates only when the endpoint domain is large or unknown, trusting only heavy-hitter estimates.
 
 ## 1. Audit of the previous benchmark (issues found before changes)
 
@@ -30,7 +30,7 @@ All are addressed below without modifying production code. The original seed-42 
 - Harness: `benchmark/load-test.cjs` (Node, stdlib only; independent JS implementations — see §9 for Spark differences).
 - Runtime (recorded runs): Node v22.24.0 container (`node:22-alpine`), linux/x64, AMD Ryzen 3 3200G, 4 CPUs, `--expose-gc` enabled. Windows-host cross-check run: Node v24.22.0, same CPU.
 - Seed: 42 (deterministic; repeated docker runs reproduced accuracy/memory figures exactly).
-- Timing: batch timing = 1 warm-up + 3 repetitions over a pre-generated batch (120,000 events for stream profiles), reporting median ns/event across reps; sampled latency = every 997th event timed individually (separate from batch throughput); finalize timed per group. GC outliers (>1 ms, >10 ms) counted in samples, never removed.
+- Timing: batch timing = 1 warm-up + 7 repetitions (`BENCH_REPS`, default 7) over a pre-generated batch (120,000 events for stream profiles), reporting **median ns/event across reps with min–max dispersion**; sampled latency = every 997th event timed individually (separate from batch throughput); finalize timed per group. GC outliers (>1 ms, >10 ms) counted in samples, never removed. With 7 reps and a live stack sharing the CPU, dispersion is wide (baseline exact reps span 132–337 ns/event) — medians are indicative; no statistical-significance claim is made.
 - Accuracy definitions: signed relative error = (est − exact)/exact; MARE = mean absolute relative error; RMSE over signed errors; bias = mean signed error. RSE (theoretical σ) is **not** MARE: for a normal estimator, E|error| ≈ σ·√(2/π) ≈ 0.8σ.
 - Reproduce:
   ```bash
@@ -51,6 +51,7 @@ All are addressed below without modifying production code. The original seed-42 
 | `cardinality` | Per-group distinct sweep K = 100 / 1,000 / 10,000 / 50,000 (8 trials each, events = 3K/group) | HLL accuracy/memory vs per-group cardinality |
 | `zipf` | Baseline shape, Pareto/Zipf-like client choice (α=1) | Skew effect on error and cost |
 | `endpoints` | Endpoint domains 2 / 10 / 100 / 1,000; 20,000 events/group; Top-1/Top-2 counts within ~1%; candidates from SpaceSaving(1000), mirroring Spark `approx_top_k` | CMS ranking/frequency accuracy incl. near-ties |
+| `strings` | 600,000 baseline-shaped events run twice: identical String objects reused (cached) vs freshly materialized equivalent strings per rep/path (fresh, generation excluded from timing) | Resolve batch-vs-sampled timing discrepancy (§6.1) |
 
 ## 4. Historical baseline (pre-audit run, preserved for comparability)
 
@@ -83,13 +84,17 @@ Notes: (measured) Baseline/repeated/zipf from container runs; cardinality trials
 
 (measured; 4 groups × 20,000 events per domain; candidates from SpaceSaving(1000) as in Spark's `approx_top_k`; errors over **all** endpoints, not only Top-1 matches; RMSE at D=1000 = 220.48%, overestimation 88.8% of items.) At D=1,000 the heavy hitters still rank first, but low-count tail items (true counts ~1–20) are inflated by collisions with heavy items sharing counters — exactly the CMS one-sided error. Frequency estimates are therefore trustworthy only for heavy items at large domains, and exact there too at D≤100.
 
+### 5.3 Verified gateway endpoint domain (production source)
+
+The gateway's endpoint domain is **exactly four** categories — `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/embeddings` — from `EventGenerator.endpointModels` (ChatGPT-family models on the first two, Claude on `/v1/messages`, embeddings on `/v1/embeddings`). The current Spark grouping is tenant × model, so per group the candidate domain is **1 endpoint by default and at most 2** (GPT models under the multi-endpoint generator setting). The earlier "two-endpoint" shorthand referred to that per-group candidate count, not the gateway domain. For this known, fixed domain of four, exact counters (≤2 counters per group, ~tens of bytes) dominate CMS (10,880 B/group fixed + per-event hashing) on memory, update cost, and accuracy simultaneously — CMS's value only appears when the candidate domain is large or unknown, as in the synthetic D=1,000 profile. The D≤100 crossover observed here is harness- and workload-specific (20,000 events/group, JS), **not** a universal threshold.
+
 ## 6. Performance results (batch timing; sampled latencies separate)
 
-Update cost, median ns/event over pre-generated batches (warm-up + 3 reps; batch includes fresh-state allocation per rep):
+Update cost, median ns/event over pre-generated batches (warm-up + reps as labelled; batch includes fresh-state allocation per rep; min–max dispersion in parentheses):
 
 | Profile | Exact | Sketch (+candidates) | Ratio |
 |---|---|---|---|
-| baseline | 114.3 | 277.3 | sketch 2.4× slower |
+| baseline (7 reps) | 201.2 (132.0–337.3) | 385.3 (298.4–622.1) | sketch ~1.9× slower (median) |
 | repeated | 68.5 | 110.9 | sketch 1.6× slower |
 | zipf | 69.6 | 200.4 | sketch 2.9× slower |
 | cardinality K=100 | 569.7 | 3,791.4 | allocation-dominated tiny batch — indicative only |
@@ -107,11 +112,22 @@ Amortized computation (batch-median update total + measured finalize total, ÷ a
 
 | Profile | Exact ns/event | Sketch ns/event | Speedup (exact/sketch) |
 |---|---|---|---|
-| baseline | 133.2 | 330.5 | 0.40× |
+| baseline (7 reps) | 224.5 | 447.8 | 0.50× |
 | repeated | 69.6 | 115.8 | 0.60× |
 | zipf | 74.6 | 221.5 | 0.34× |
 
 (measured/calculated; benchmark-level computation only — not Spark end-to-end throughput.)
+
+### 6.1 Controlled strings experiment (resolving batch vs sampled)
+
+Same 600,000 events, seed, order, warm-up and 7 repetitions for both workloads; string generation excluded from timing in both; the two workloads are never merged. Instrumentation overhead measured at ≈50 ns per `hrtime.bigint()` call pair (loop-dominated estimate) — material at these operation sizes, which is why batch timing is primary.
+
+| Workload | Exact batch median (min–max) | Sketch batch median (min–max) |
+|---|---|---|
+| A. Cached strings (identical objects reused) | 103.3 (102.8–116.8) ns/event | 215.5 (181.8–255.7) ns/event |
+| B. Fresh strings (new equivalent strings per rep/path) | 196.1 (188.7–338.9) ns/event | 297.6 (228.0–496.1) ns/event |
+
+Sampled latencies (every 997th event, separate method): cached — exact p50 219 ns vs sketch p50 192 ns; fresh — exact p50 348 ns vs sketch p50 247 ns (p95: 1,738 vs 595 fresh). Interpretation (measured + calculated): V8 hash caching is real and quantified — fresh strings cost exact ≈+93 ns/event at the median (103→196) because the runtime must hash each new string once, while sketch hashing (explicit FNV over characters) is unaffected (+82 ns, mostly allocation/GC noise). Hash caching therefore explains part of the exact path's fresh-string penalty, but **not** the ranking reversal: in batch timing exact is faster under *both* workloads, while sampled timing (with ~50 ns/call instrumentation on both segments, inside a loop that also maintains the other structure) favours sketch at p50. The **fresh-string workload better represents ingestion** (Spark receives freshly parsed JSON strings per event, whose hash is computed on first use), so fresh-batch numbers are the ones to cite for ingestion-like paths — still JS-only evidence that does not predict JVM behaviour. No superiority claim is made for either path on CPU from this harness.
 
 ## 7. Memory results
 
@@ -134,7 +150,8 @@ Verified against the real configuration (`ProbabilisticSketches.scala`, `Frequen
 - Heap-delta memory measurement was inconclusive (see §7); memory conclusions use logical entry counts and serialized sizes.
 - Cardinality sweep has 8 trials per K (p95/p99 = max); repeated profile's HLL estimates correlate across groups sharing the tenant pool.
 - CMS tail-frequency error at D=1,000 is real but workload-specific (20,000 events/group); Spark's gateway endpoint domain is 4, where exact counters dominate on every axis measured.
-- Batch timing reuses string objects (hash caching favours exact); sampled latency uses fresh strings. Both are reported rather than blended.
+- Batch repetitions reuse string objects (hash caching favours exact by ~93 ns/event at the median, quantified in §6.1); sampled latency uses fresh strings. Both methods are reported separately; per-event CPU ranking at nanosecond scale is method-sensitive in JS and no JVM transfer is claimed.
+- Repeated-profile (3-rep) and zipf/cardinality/endpoints rows predate the 7-rep default; baseline and strings rows use 7 reps. Dispersion is wide under concurrent stack load — medians are indicative, with no statistical-significance claim.
 
 ## 10. Engineering recommendations
 

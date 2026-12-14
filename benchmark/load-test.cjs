@@ -33,7 +33,7 @@ const os = require("node:os");
 
 const PROFILE = process.env.BENCH_PROFILE || "baseline";
 const SEED = Number(process.env.BENCH_SEED || 42);
-const REPS = Number(process.env.BENCH_REPS || 3);
+const REPS = Number(process.env.BENCH_REPS || 7);
 const TENANTS = 4, MODELS = 8, GROUPS = TENANTS * MODELS;
 const HLL_M = 512;
 const CMS_W = 272, CMS_D = 5;
@@ -208,6 +208,10 @@ function batchUpdateTiming(windowsEvents, groups, label) {
     sketchNsPerEventReps: sketchReps.map((v) => +v.toFixed(1)),
     exactMedianNsPerEvent: +medianOf(exactReps).toFixed(1),
     sketchMedianNsPerEvent: +medianOf(sketchReps).toFixed(1),
+    exactRepMinNsPerEvent: +Math.min(...exactReps).toFixed(1),
+    exactRepMaxNsPerEvent: +Math.max(...exactReps).toFixed(1),
+    sketchRepMinNsPerEvent: +Math.min(...sketchReps).toFixed(1),
+    sketchRepMaxNsPerEvent: +Math.max(...sketchReps).toFixed(1),
   };
 }
 
@@ -389,13 +393,14 @@ function runCardinalityProfile() {
     const trials = 8;
     const eventsPerGroup = 3 * K;
     const pairs = [];
-    let batchExact = null, batchSketch = null;
+    let batchExact = null, batchSketch = null, btRef = null;
     for (let trial = 0; trial < trials; trial++) {
       const events = [];
       for (let i = 0; i < eventsPerGroup; i++) events.push("c" + ((rand() * K) | 0));
       const win = [events.map((c) => [0, c, "/v1/chat/completions"])];
       if (trial === 0) {
         const bt = batchUpdateTiming(win, 1, "cardinality-K" + K);
+        btRef = bt;
         batchExact = bt.exactMedianNsPerEvent;
         batchSketch = bt.sketchMedianNsPerEvent;
       }
@@ -413,6 +418,10 @@ function runCardinalityProfile() {
       hll: stats,
       exactMedianNsPerEvent: batchExact,
       sketchMedianNsPerEvent: batchSketch,
+      exactRepMinNsPerEvent: btRef ? btRef.exactRepMinNsPerEvent : null,
+      exactRepMaxNsPerEvent: btRef ? btRef.exactRepMaxNsPerEvent : null,
+      sketchRepMinNsPerEvent: btRef ? btRef.sketchRepMinNsPerEvent : null,
+      sketchRepMaxNsPerEvent: btRef ? btRef.sketchRepMaxNsPerEvent : null,
       exactEntriesPerGroup: +(pairs.reduce((a, p) => a + p.exact, 0) / pairs.length).toFixed(1),
       sketchBytesPerGroup: HLL_M,
     });
@@ -517,6 +526,126 @@ function runEndpointsProfile() {
   return { profile: "endpoints", rows };
 }
 
+function runStringExperiment() {
+  // Controlled A/B: identical events/seed/order. A reuses the same String
+  // objects across repetitions (V8 caches their hash codes, favouring the
+  // exact path whose Set/Map relies on the runtime hash). B materializes
+  // fresh equivalent strings per repetition/path BEFORE timing (generation
+  // excluded from both measurements), mirroring parsed-JSON ingress where
+  // every event string is a new object whose hash is computed on first use.
+  const rand = mulberry32(SEED);
+  const TOTAL = Number(process.env.BENCH_STRING_EVENTS || 600000);
+  const WIN = 6000;
+  const POOL = Number(process.env.BENCH_CLIENTS_PER_TENANT || 50000);
+  const windows = [];
+  for (let start = 0; start < TOTAL; start += WIN) {
+    const count = Math.min(WIN, TOTAL - start);
+    const ev = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const tenant = (rand() * TENANTS) | 0;
+      const model = (rand() * MODELS) | 0;
+      const eps = MODEL_ENDPOINTS[model];
+      ev[i] = [tenant * MODELS + model,
+               "client-" + tenant + "-" + ((rand() * POOL) | 0),
+               eps[(rand() * eps.length) | 0]];
+    }
+    windows.push(ev);
+  }
+  const freshCopy = (s) => Buffer.from(s, "utf8").toString("utf8");
+  const materialize = (fresh) =>
+    fresh ? windows.map((w) => w.map(([g, c, e]) => [g, freshCopy(c), freshCopy(e)])) : windows;
+
+  const timedUpdate = (wins, sketch) => {
+    const t0 = process.hrtime.bigint();
+    for (const win of wins) {
+      const st = sketch ? newSketchState(GROUPS) : newExactState(GROUPS);
+      for (const [g, c, e] of win) {
+        if (sketch) updateSketch(st, g, c, e); else updateExact(st, g, c, e);
+      }
+    }
+    return process.hrtime.bigint() - t0;
+  };
+  const repsOf = (kind) => {
+    const exactReps = [], sketchReps = [];
+    for (let r = 0; r < REPS; r++) {
+      if (kind === "cached") {
+        exactReps.push(Number(timedUpdate(windows, false)) / TOTAL);
+        sketchReps.push(Number(timedUpdate(windows, true)) / TOTAL);
+      } else {
+        const forExact = materialize(true);
+        const forSketch = materialize(true);
+        exactReps.push(Number(timedUpdate(forExact, false)) / TOTAL);
+        sketchReps.push(Number(timedUpdate(forSketch, true)) / TOTAL);
+      }
+    }
+    return { exactReps, sketchReps };
+  };
+  // Warm-up (discarded, both workloads)
+  timedUpdate(windows, false); timedUpdate(windows, true);
+  timedUpdate(materialize(true), false); timedUpdate(materialize(true), true);
+  const cached = repsOf("cached");
+  const fresh = repsOf("fresh");
+
+  const sampledPass = (exactWins, sketchWins) => {
+    const exactSamples = [], sketchSamples = [];
+    let idx = 0;
+    const exact = newExactState(GROUPS), sketch = newSketchState(GROUPS);
+    // sampled pass is per-window-state like the accuracy pass; simplify to
+    // one pass over all windows with resets, timing every 997th event.
+    for (let w = 0; w < exactWins.length; w++) {
+      const exWin = newExactState(GROUPS), skWin = newSketchState(GROUPS);
+      void exact; void sketch;
+      const ew = exactWins[w], sw = sketchWins[w];
+      for (let i = 0; i < ew.length; i++) {
+        const sampled = idx % 997 === 0;
+        if (sampled) {
+          let t0 = process.hrtime.bigint();
+          updateExact(exWin, ew[i][0], ew[i][1], ew[i][2]);
+          exactSamples.push(Number(process.hrtime.bigint() - t0));
+          t0 = process.hrtime.bigint();
+          updateSketch(skWin, sw[i][0], sw[i][1], sw[i][2]);
+          sketchSamples.push(Number(process.hrtime.bigint() - t0));
+        } else {
+          updateExact(exWin, ew[i][0], ew[i][1], ew[i][2]);
+          updateSketch(skWin, sw[i][0], sw[i][1], sw[i][2]);
+        }
+        idx++;
+      }
+    }
+    return { exact: summarize(exactSamples), sketch: summarize(sketchSamples),
+             exactOutliersGt1ms: exactSamples.filter((v) => v > 1e6).length,
+             sketchOutliersGt1ms: sketchSamples.filter((v) => v > 1e6).length };
+  };
+  const sampledCached = sampledPass(windows, windows);
+  const sampledFresh = sampledPass(materialize(true), materialize(true));
+
+  // Instrumentation overhead: cost of one hrtime.bigint() call pair.
+  {
+    const N = 200000;
+    const t0 = process.hrtime.bigint();
+    for (let i = 0; i < N; i++) process.hrtime.bigint();
+    var instrNsPerCall = Number(process.hrtime.bigint() - t0) / N;
+  }
+  const stats = (reps) => ({
+    reps: reps.map((v) => +v.toFixed(1)),
+    median: +medianOf(reps).toFixed(1),
+    min: +Math.min(...reps).toFixed(1),
+    max: +Math.max(...reps).toFixed(1),
+  });
+  return {
+    profile: "strings",
+    events: TOTAL,
+    windows: windows.length,
+    clientsPerTenantPool: POOL,
+    batch: {
+      cachedStrings: { exact: stats(cached.exactReps), sketch: stats(cached.sketchReps) },
+      freshStrings: { exact: stats(fresh.exactReps), sketch: stats(fresh.sketchReps) },
+    },
+    sampled: { cachedStrings: sampledCached, freshStrings: sampledFresh },
+    instrumentation: { hrtimeCallNsApprox: +instrNsPerCall.toFixed(1), note: "includes loop overhead; timer resolution is far below per-event op costs" },
+  };
+}
+
 const runtime = {
   node: process.version,
   platform: process.platform,
@@ -535,6 +664,7 @@ const runtime = {
 let result;
 if (PROFILE === "cardinality") result = runCardinalityProfile();
 else if (PROFILE === "endpoints") result = runEndpointsProfile();
+else if (PROFILE === "strings") result = runStringExperiment();
 else result = runStreamProfile(PROFILE);
 
 console.log(JSON.stringify({ runtime, ...result }, null, 2));

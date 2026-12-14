@@ -266,6 +266,7 @@ services:
       BENCH_CLIENTS_PER_TENANT: "50000"
       BENCH_WINDOW_EVENTS: "6000"
       BENCH_SEED: "42"
+      BENCH_REPS: "7"
     command: ["node", "--expose-gc", "load-test.cjs"]
 
 
