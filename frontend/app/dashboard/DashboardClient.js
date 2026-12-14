@@ -491,7 +491,10 @@ export default function DashboardClient({ email }) {
                 No data in this range.{" "}
                 {data.recentLogs.length > 0
                   ? "Recent events below sit outside the chart range."
-                  : "No processed minutes or events are stored yet."}
+                  : "No processed minutes or events are stored yet."}{" "}
+                After a fresh start, raw events take about 2 minutes and the first
+                one-minute metrics about 3–4 minutes to appear (Spark startup + 2-minute
+                event-time watermark).
               </p>
             )}
             <div className="stat-grid">
