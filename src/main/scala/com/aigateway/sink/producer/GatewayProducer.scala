@@ -72,7 +72,9 @@ object GatewayProducer {
       status503Percent = gen.status503Percent,
       status504Percent = gen.status504Percent,
       paretoEnabled = gen.paretoEnabled,
-      paretoAlpha = gen.paretoAlpha
+      paretoAlpha = gen.paretoAlpha,
+      clientsPerTenant = gen.clientsPerTenant,
+      multiEndpoint = gen.multiEndpoint
     )
 
     val producer = new KafkaProducer[String, String](
@@ -113,6 +115,7 @@ object GatewayProducer {
     println(s"Kafka brokers: $bootstrapServers")
     println(s"Topic: $topic")
     println(s"Events per second (baseline): $eventsPerSecond")
+    println(s"Clients per tenant: ${gen.clientsPerTenant} | Multi-endpoint: ${gen.multiEndpoint} | Pareto: ${gen.paretoEnabled} (alpha=${gen.paretoAlpha})")
     println(
       s"Spikes: every ${gen.spikeIntervalSeconds}s for ${gen.spikeDurationSeconds}s " +
         s"at ${gen.spikeEps} eps | Dips: every ${gen.dipIntervalSeconds}s for " +

@@ -23,7 +23,13 @@ object EventGenerator {
       status503Percent: Double = 0.0,
       status504Percent: Double = 0.0,
       paretoEnabled: Boolean = false,
-      paretoAlpha: Double = 1.0
+      paretoAlpha: Double = 1.0,
+      // Clients generated per tenant. The default (2) preserves the original
+      // demo populations; larger values stress cardinality sketches (HLL++).
+      clientsPerTenant: Int = 2,
+      // When true, GPT models are also served via /v1/responses (in addition
+      // to /v1/chat/completions), so endpoint frequency ranking is non-trivial.
+      multiEndpoint: Boolean = false
   )
 
   object GeneratorConfig {
@@ -45,6 +51,39 @@ object EventGenerator {
     "/v1/messages" -> Vector("claude-3-5-sonnet", "claude-3-haiku"),
     "/v1/embeddings" -> Vector("text-embedding-3-small", "text-embedding-3-large")
   )
+
+  // Endpoints that can serve each model when multiEndpoint is enabled.
+  // GPT chat models accept both chat completions and responses APIs;
+  // Claude and embedding models keep their single endpoint.
+  private val modelEndpoints: Map[String, Vector[String]] = Map(
+    "gpt-4o-mini" -> Vector("/v1/chat/completions", "/v1/responses"),
+    "gpt-4o" -> Vector("/v1/chat/completions", "/v1/responses"),
+    "gpt-4.1-mini" -> Vector("/v1/chat/completions", "/v1/responses"),
+    "gpt-4.1" -> Vector("/v1/chat/completions", "/v1/responses"),
+    "claude-3-5-sonnet" -> Vector("/v1/messages"),
+    "claude-3-haiku" -> Vector("/v1/messages"),
+    "text-embedding-3-small" -> Vector("/v1/embeddings"),
+    "text-embedding-3-large" -> Vector("/v1/embeddings")
+  )
+
+  private val allModels: Vector[String] =
+    endpointModels.flatMap(_._2).distinct
+
+  // Tenant populations are built once per clientsPerTenant value and cached.
+  // With the default (2) the original named client pairs are preserved.
+  private val tenantsCache =
+    new scala.collection.concurrent.TrieMap[Int, Vector[Tenant]]()
+
+  private def tenantsFor(clientsPerTenant: Int): Vector[Tenant] =
+    tenantsCache.getOrElseUpdate(clientsPerTenant, {
+      if (clientsPerTenant <= 2) tenants
+      else
+        tenants.zipWithIndex.map { case (base, tenantIndex) =>
+          Tenant(
+            base.tenantId,
+            Vector.tabulate(clientsPerTenant)(i => s"client-$tenantIndex-$i"))
+        }
+    })
 
   private val emailNames = Vector(
     "alex.morgan",
@@ -76,11 +115,19 @@ object EventGenerator {
    */
   def nextEvent(config: GeneratorConfig = GeneratorConfig.defaults): GatewayEvent = {
     val random = ThreadLocalRandom.current()
-    val tenant = tenants(weightedIndex(random, tenantWeights(config)))
+    val allTenants = tenantsFor(config.clientsPerTenant)
+    val tenant = allTenants(weightedIndex(random, tenantWeights(config, allTenants.size)))
     val clientId = tenant.clientIds(
       weightedIndex(random, clientWeights(tenant.clientIds.size, config)))
-    val (endpoint, models) = endpointModels(random.nextInt(endpointModels.size))
-    val model = models(random.nextInt(models.size))
+    val (endpoint, model) =
+      if (config.multiEndpoint) {
+        val m = allModels(random.nextInt(allModels.size))
+        val endpoints = modelEndpoints(m)
+        (endpoints(random.nextInt(endpoints.size)), m)
+      } else {
+        val (ep, models) = endpointModels(random.nextInt(endpointModels.size))
+        (ep, models(random.nextInt(models.size)))
+      }
     val statusCode = nextStatusCode(random, config)
     val isEmbedding = endpoint == "/v1/embeddings"
 
@@ -183,8 +230,8 @@ object EventGenerator {
     StatusOrder(weightedIndex(random, weights))
   }
 
-  private def tenantWeights(config: GeneratorConfig): Seq[Double] =
-    rankWeights(tenants.size, config)
+  private def tenantWeights(config: GeneratorConfig, tenantCount: Int): Seq[Double] =
+    rankWeights(tenantCount, config)
 
   private def clientWeights(count: Int, config: GeneratorConfig): Seq[Double] =
     rankWeights(count, config)
