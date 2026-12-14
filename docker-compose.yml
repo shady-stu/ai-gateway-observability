@@ -251,6 +251,23 @@ services:
     networks:
       - gateway-network
 
+  # Severe-load sketch benchmark (opt-in profile; does not start with a
+  # plain `docker compose up`). Run it with:
+  #   docker compose --profile test run --rm benchmark
+  benchmark:
+    image: node:22-alpine
+    container_name: ai-gateway-benchmark
+    profiles: ["test"]
+    working_dir: /bench
+    volumes:
+      - ./benchmark:/bench:ro
+    environment:
+      BENCH_EVENTS: "2000000"
+      BENCH_CLIENTS_PER_TENANT: "50000"
+      BENCH_WINDOW_EVENTS: "6000"
+      BENCH_SEED: "42"
+    command: ["node", "load-test.cjs"]
+
 
 volumes:
   kafka_data:
