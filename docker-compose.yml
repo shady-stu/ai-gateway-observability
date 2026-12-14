@@ -226,6 +226,31 @@ services:
     networks:
       - gateway-network
 
+  # Web dashboard (Next.js, source in ./frontend). Reads the same Atlas
+  # database as the Spark sinks. It is the only user-facing service:
+  #   docker compose up --build   ->   http://localhost:3000
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: ai-gateway-observability-frontend:latest
+    container_name: ai-gateway-frontend
+
+    environment:
+      # Single source of truth: the root .env already used by the Spark app.
+      MONGODB_URI: ${MONGO_URI:?MONGO_URI must be set in the root .env file}
+      MONGODB_DB: ${MONGO_DATABASE:-ai_gateway}
+      DEMO_EMAIL: ${DEMO_EMAIL:-demo@ai-gateway.local}
+      # Demo credentials only — set DEMO_PASSWORD / AUTH_SECRET in the root
+      # .env for any real use. Defaults exist so the demo just runs.
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-demo1234}
+      AUTH_SECRET: ${AUTH_SECRET:-demo-only-change-me}
+    ports:
+      - "3000:3000"
+
+    networks:
+      - gateway-network
+
 
 volumes:
   kafka_data:
