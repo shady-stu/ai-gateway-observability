@@ -45,7 +45,7 @@ MongoDB Atlas (managed deployment, reached via `MONGO_URI`) stores processed raw
 
 **5. Presentation**
 
-A separate Next.js frontend repository reads the same Atlas collections (it is not started by this project's Compose stack) and presents landing totals, the last-60-minutes series, per-model usage, estimated top endpoints, freshness state, and the latest raw request logs.
+A Next.js frontend (source in `frontend/`, also developed in its own repository) reads the same Atlas collections and presents landing totals, the last-60-minutes series, per-model and per-tenant usage, estimated top endpoints, per-window unique-client estimates, freshness state, and the latest raw request logs. It runs as the `frontend` Compose service — see Section 11.
 
 ## 3. Technology Stack and Engineering Decisions
 
@@ -216,7 +216,9 @@ multi-stage Dockerfile based on the Spark 4.3.0 / Java 21 runtime image, then st
 3. `spark-master` / `spark-worker` — Spark cluster daemons;
 4. `streaming-app` — submits `GatewayStreamingApp` to the cluster
    (Spark UI inside the container on port 4040);
-5. `producer` — the existing `GatewayProducer`, publishing 100 events/sec.
+5. `producer` — the existing `GatewayProducer`, publishing 100 events/sec;
+6. `frontend` — the Next.js dashboard on http://localhost:3000, reading the
+   same Atlas database (login: `demo@ai-gateway.local` / `demo1234` by default).
 
 Processed data is written to MongoDB Atlas (`raw_request_logs` and
 `minute_usage_metrics` in the configured database). Kafka data and Spark
@@ -246,4 +248,6 @@ Stop the stack with Ctrl+C, then remove containers/networks with:
 docker compose down        # add -v to also delete Kafka data and Spark checkpoints
 ```
 
-The web dashboard is a separate Next.js frontend (its own repository/folder, not a Compose service here) that reads the same Atlas database; run it with its own `.env.local` pointing at the same `MONGODB_URI`.
+> **Troubleshooting — stale checkpoints:** if `streaming-app` fails with `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA` after pipeline code changes, reset the checkpoint volume and start again: `docker compose down && docker volume rm <project>_spark-checkpoints && docker compose up -d` (Kafka/Atlas data are preserved; only streaming state resets).
+
+The web dashboard runs as the `frontend` Compose service (Next.js source in `frontend/`), included in the same `docker compose up --build` command. It reads the same Atlas database using `MONGO_URI`/`MONGO_DATABASE` from the root `.env` (mapped to `MONGODB_URI`/`MONGODB_DB` for the app); demo credentials default to `demo@ai-gateway.local` / `demo1234` unless `DEMO_EMAIL`/`DEMO_PASSWORD`/`AUTH_SECRET` are set in the root `.env`. Open http://localhost:3000, log in, and the dashboard counts up as Spark windows land (first windows appear a few minutes after startup, due to the 2-minute watermark).

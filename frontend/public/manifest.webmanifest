@@ -1,0 +1,12 @@
+{
+  "name": "AI Gateway Observability",
+  "short_name": "AI Gateway",
+  "description": "Live demo of the AI gateway observability pipeline: producer to Kafka to Spark Structured Streaming to MongoDB Atlas.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

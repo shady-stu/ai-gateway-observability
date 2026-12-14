@@ -1,0 +1,17 @@
+{
+  "name": "ai-gateway-observability-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Simple landing page, demo login, and MongoDB dashboard for the AI Gateway Observability pipeline (Kafka -> Spark -> MongoDB Atlas).",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "mongodb": "^7.10.0",
+    "next": "^16.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}
