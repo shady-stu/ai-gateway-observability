@@ -65,7 +65,7 @@ The data is synthetic: a Scala generator simulates gateway requests (Section 3.1
 
 Component responsibilities:
 
-- **Producer** (`producer/EventGenerator.scala`, `producer/GatewayProducer.scala`): generates one JSON event per request and publishes it to Kafka keyed by `tenantId`. It can emulate status distributions (default 94% 200 / 4% 429 / 2% 500), token/latency behaviour per status, and — behind generator knobs — Pareto client skew, traffic spikes/dips, duplicates, delayed (out-of-order) events and malformed records.
+- **Producer** (`producer/EventGenerator.scala`, `producer/GatewayProducer.scala`): generates one JSON event per request and publishes it to Kafka keyed by `tenantId`. It can emulate status distributions (default 94% 200 / 4% 429 / 2% 500), token/latency behaviour per status, and — behind generator knobs (`GEN_CLIENTS_PER_TENANT`, `GEN_MULTI_ENDPOINT`, Pareto, spikes/dips, duplicates, out-of-order, malformed) — cardinality stress for sketch evaluation, enabled live for the Section 4.2 experiment.
 - **Kafka**: buffers events in topic `ai-gateway-events` (3 partitions, replication factor 1 in the local deployment), decoupling ingestion from processing.
 - **Streaming core** (`streaming/KafkaSource.scala`, `streaming/SanitizerAndCost.scala`): reads the topic (`startingOffsets=latest`), parses JSON permissively against the event schema, drops invalid rows, removes raw email PII (`user_email` is replaced by its lowercase SHA-256 hash), and attaches `estimated_cost_usd` from per-model reference token prices (unknown models fall back to the highest chat rate instead of costing $0).
 - **Stream A** (`sink/RawLogsSink.scala`): writes sanitized rows to `raw_request_logs`, adding a per-micro-batch `is_possible_duplicate` flag; documents are upserted by `requestId`.
@@ -120,6 +120,20 @@ Evaluation was performed read-only on 2026-12-14 against the Atlas data stored b
 
 The CMS zero error is expected here, not a validation of the ε bound: with a single distinct item per group there are no cross-item hash collisions to inflate the minimum counter, so the estimate equals the true count. Likewise HLL++ is exact in its sparse regime at cardinality 2, so the 5% σ is not stressed. An apparent CMS overestimate of +27% appears if raw-log counts are used as ground truth for the overlapping windows, but that is an artifact of the incomplete raw slice (e.g. one window stores 1,014 raw documents against ~6,000 Stream-B requests); against Stream B's deduplicated population the CMS estimates are exact. A meaningful error evaluation requires a generator configuration with many clients per tenant and several endpoints per model (the generator already exposes Pareto client skew and configurable status mixes behind knobs, off by default).
 
+**Cardinality-stress experiment (2026-12-14).** To validate the sketches beyond the default demo cardinalities, the generator's new knobs were enabled live (`GEN_CLIENTS_PER_TENANT=200`, `GEN_MULTI_ENDPOINT=true` — GPT models served via both `/v1/chat/completions` and `/v1/responses`; defaults remain 2 clients/tenant and one endpoint per model). After ~20 minutes at 100 events/sec (104,254 raw events scanned; 544 tenant×model×minute groups with matching raw and metric documents), exact recomputation from `raw_request_logs` gave:
+
+| Quantity | Measured result |
+|---|---|
+| Exact distinct clients per group | mean 111.5 (p50 114, max 134; pool 200/tenant) |
+| HLL++ absolute relative error | **mean 2.34%**, p50 1.83%, p95 5.93%, max 8.41% (n=544); mean signed bias +0.63% |
+| Distinct endpoints per group | mean 1.5 (GPT groups: 2; others: 1) |
+| CMS Top-1 agreement with exact ranking | **99.1%** (539/544; disagreements are near-tie orderings) |
+| CMS frequency error on agreed Top-1 | 0.00 mean/max absolute relative error (≤2 items/group: no counter collisions inflate the minimum) |
+| CMS serialized size | 11,276 bytes/group, constant across all 544 groups |
+| Exact distinct-state size (proxy) | 111 client IDs/group on average, 1,276 characters of ID text per group (Java set overhead not counted) |
+
+The HLL++ result validates the configured 5% relative-error target at realistic per-group cardinality: observed mean absolute error (2.3%) and p95 (5.9%) are consistent with σ ≈ 5%. The CMS Top-1 agreement (99.1%) shows the sketch ranking reproduces the exact hottest endpoint even with two candidate endpoints per GPT group; its frequency estimates remain exact here because endpoint cardinality per group is inherently tiny (a handful of real API endpoints), so the ε·N bound is not approached. Reproduce with `frontend/scripts/evaluate-sketches.cjs` (`START_ISO=... node scripts/evaluate-sketches.cjs` after `npm ci` in `frontend/`).
+
 ### 4.3 Comparison: memory
 
 | Quantity | Exact | Sketch (measured/theoretical) |
@@ -164,13 +178,13 @@ Charts: the dashboard renders the last-60-minutes Requests/Errors/Estimated-cost
 
 ## 6. Challenges and limitations
 
-- **Demo cardinality does not stress the sketches.** With 2 clients per tenant and 1 endpoint per model, HLL++ and CMS are exact (Sections 4.2–4.3); the advertised error bounds (5% σ; ε·N) remain unvalidated at scale. The generator's Pareto/spike/duplicate/late/malformed knobs exist but default to off, and no benchmark run at higher rates (e.g. the suggested 1,000 events/sec) is recorded.
+- **Default demo cardinality is still small.** With the default generator settings (2 clients per tenant, 1 endpoint per model) the sketches are exact; the cardinality-stress experiment (200 clients/tenant, GPT multi-endpoint, Section 4.2) validates HLL++ at ~111 distinct clients/group (mean error 2.3%), but internet-scale cardinalities and higher rates (e.g. the suggested 1,000 events/sec) remain unbenchmarked, and CMS frequency error is still 0 at ≤2 endpoints/group by construction.
 - **Independent stream checkpoints can diverge.** Stream A and Stream B checkpoint separately; after restarts the stored raw slice overlapped the metrics in only 2 of 5 windows, which limits exact-vs-estimate auditing from storage alone. `startingOffsets=latest` also means events produced while Spark is down are never processed.
 - **No automated tests are present.** `build.sbt` declares ScalaTest (test scope, serial execution) and the README describes a test tree, but `src/test` does not exist in the repository; validation was by running the pipeline and inspecting outputs/dashboard.
 - **Failover is not demonstrated locally.** `scripts/verify-replica-set.sh` and `scripts/simulate-failover.sh` are empty (0-byte) placeholders; Kafka runs single-node with replication factor 1, and MongoDB high availability is whatever the managed Atlas deployment provides — none of it was exercised by a local failover test.
 - **Documentation drift.** The project hub subtitle and parts of the README describe Spark 3.5.3 / Scala 2.12, a 3-node MongoDB replica set, and a Bloom-filter duplicate check; the implemented system is Spark 4.3.0 / Scala 2.13.18 (`build.sbt`), Kafka 4.4.0 single-node (`docker-compose.yml`), Atlas-managed MongoDB, and duplicate handling by `requestId` deduplication/upsert (the per-batch flag in Stream A is a rolling `count` over the micro-batch, not a Bloom filter). Estimates follow the code.
 - **Estimates are only as good as their assumptions.** Cost uses hardcoded reference prices with a highest-rate fallback for unknown models; HLL++ estimates are per-window and must not be summed across windows (the dashboard therefore does not display a summed unique-client total); events arriving >2 minutes late are dropped from Stream B by the watermark.
-- **With more time:** (i) add the missing unit/integration tests, starting with sanitizer, merger-join and sketch-vs-exact properties; (ii) run a recorded benchmark sweep (50→1,000+ events/sec, Pareto clients, multiple endpoints per model) measuring sketch error/memory/time against exact Spark aggregations; (iii) persist a per-window evaluation table (exact vs. estimated) so error is auditable from storage; (iv) implement the replica-set verification/failover scripts and a multi-broker topic (RF ≥ 3); (v) surface per-window unique-client estimates in the dashboard correctly (per window, never summed) and add a batch backfill job for late data; (vi) externalize token prices to configuration.
+- **With more time:** (i) add the missing unit/integration tests, starting with sanitizer, merger-join and sketch-vs-exact properties; (ii) extend the sketch benchmark to higher rates and Pareto-skewed clients (1,000+ events/sec), measuring error/memory/time against exact Spark aggregations (the 100 events/sec, 200-clients/tenant point is measured in Section 4.2); (iii) persist a per-window evaluation table (exact vs. estimated) so error is auditable from storage; (iv) implement the replica-set verification/failover scripts and a multi-broker topic (RF ≥ 3); (v) surface per-window unique-client estimates in the dashboard correctly (per window, never summed) and add a batch backfill job for late data; (vi) externalize token prices to configuration.
 
 ## 7. Contribution statement
 

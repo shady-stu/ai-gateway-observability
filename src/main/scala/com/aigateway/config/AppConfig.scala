@@ -78,6 +78,12 @@ object AppConfig {
     val paretoEnabled: Boolean = genConfig.getBoolean("pareto-enabled")
     val paretoAlpha: Double = genConfig.getDouble("pareto-alpha")
 
+    // Cardinality stress knobs for sketch evaluation experiments.
+    // Defaults preserve the original demo populations (2 clients/tenant,
+    // one endpoint per model).
+    val clientsPerTenant: Int = genConfig.getInt("clients-per-tenant")
+    val multiEndpoint: Boolean = genConfig.getBoolean("multi-endpoint")
+
     val spikeIntervalSeconds: Long = genConfig.getLong("spike-interval-seconds")
     val spikeDurationSeconds: Long = genConfig.getLong("spike-duration-seconds")
     val spikeEps: Int = genConfig.getInt("spike-eps")
@@ -104,6 +110,9 @@ object AppConfig {
       java.lang.Math.abs(statusPercents.sum - 100.0) < 1e-6,
       s"generator status percentages must sum to 100, got ${statusPercents.sum}")
     require(paretoAlpha > 0.0, "GEN_PARETO_ALPHA must be > 0")
+    require(
+      clientsPerTenant >= 1 && clientsPerTenant <= 100000,
+      "GEN_CLIENTS_PER_TENANT must be between 1 and 100000")
     require(
       spikeIntervalSeconds >= 0 && spikeDurationSeconds >= 0 &&
         spikeDurationSeconds <= spikeIntervalSeconds,
