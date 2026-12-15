@@ -20,6 +20,8 @@
   --danger: #f85149;
   --radius: 10px;
   --radius-sm: 6px;
+  /* Sticky dashboard section nav sits directly below the sticky header. */
+  --dash-nav-top: 61px;
 }
 
 * {
@@ -646,6 +648,7 @@ table.data.table--models { min-width: 1020px; }
 table.data.table--tenants { min-width: 980px; }
 table.data.table--matrix { min-width: 880px; }
 table.data.table--endpoints { min-width: 480px; }
+table.data.table--problems { min-width: 1240px; }
 table.data td.time {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
@@ -708,6 +711,25 @@ table.data td.time {
   font-size: 14px;
 }
 
+.latency-slow {
+  color: var(--warning);
+  font-weight: 650;
+}
+.dash-issue {
+  display: inline-block;
+  margin-inline-end: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.issue-error { color: var(--danger); border-color: var(--danger); background: rgba(248, 81, 73, 0.1); }
+.issue-slow { color: var(--warning); border-color: var(--warning); background: rgba(210, 153, 34, 0.1); }
+.issue-duplicate { color: var(--accent); border-color: var(--accent); background: rgba(47, 129, 247, 0.1); }
+.dash-pagination { margin-top: 14px; }
+
 .empty-note {
   color: var(--muted);
   font-size: 14px;
@@ -737,21 +759,49 @@ table.data td.time {
 .live-dot[data-state="error"]::before { background: var(--danger); }
 .stat-sub--warn { color: var(--warning); font-weight: 600; }
 .dash-jumps {
+  position: sticky;
+  top: var(--dash-nav-top);
+  z-index: 15;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px 24px;
-  margin-top: 24px;
+  margin-top: 16px;
+  padding-block: 4px;
+  background: var(--bg);
   border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
+.dash-jumps::-webkit-scrollbar { height: 4px; }
 .dash-jumps a {
   display: inline-flex;
   align-items: center;
-  min-height: 44px;
+  flex: none;
+  min-height: 42px;
   color: var(--text);
   font-size: 14px;
+  white-space: nowrap;
   text-underline-offset: 4px;
 }
+.dash-jumps a[aria-current="true"] {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
 .dash-main h2[id] { scroll-margin-top: 140px; }
+.dash-main:has(.dash-jumps) h2[id] {
+  scroll-margin-top: calc(var(--dash-nav-top) + var(--dash-nav-height, 55px) + 8px);
+}
+.back-to-top {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 30;
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.back-to-top:focus-visible { outline-offset: 3px; }
 .panel, .stat-card { min-width: 0; }
 .stat-value { overflow-wrap: anywhere; }
 .password-row { display: flex; align-items: stretch; gap: 8px; }
@@ -759,6 +809,7 @@ table.data td.time {
 .login-form .password-row .btn { width: auto; margin: 0; min-width: 68px; }
 
 @media (max-width: 640px) {
+  :root { --dash-nav-top: 122px; }
   .site-header .container { flex-wrap: wrap; gap: 4px 16px; padding-block: 8px; }
   .main-nav { flex-wrap: wrap; margin-left: 0; }
   .account-label { overflow-wrap: anywhere; }
@@ -767,6 +818,9 @@ table.data td.time {
   .dash-main .stat-grid { gap: 8px; }
   .dash-main .stat-card { padding: 13px 12px; }
   .dash-main .stat-value { font-size: 23px; }
+  .dash-jumps { margin-top: 10px; gap: 8px 18px; }
+  .dash-jumps a { min-height: 40px; }
+  .back-to-top { right: 12px; bottom: 12px; }
 }
 
 @media (pointer: coarse) {
