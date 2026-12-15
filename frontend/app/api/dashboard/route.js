@@ -1,12 +1,23 @@
 import { getSessionUser } from "../../../lib/auth";
-import { getDashboardData } from "../../../lib/queries";
+import { getDashboardData, getDashboardSections } from "../../../lib/queries";
 
-export async function GET() {
+export async function GET(request) {
   const user = await getSessionUser();
   if (!user) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
   try {
+    // Section-scoped reads are additive: without ?section= the full payload
+    // is returned exactly as before (initial load / manual refresh).
+    const section = new URL(request.url).searchParams.get("section");
+    if (section === "analytics") {
+      return Response.json(await getDashboardSections([
+        "traffic", "models", "tenants", "endpoints",
+      ]));
+    }
+    if (section === "logs") {
+      return Response.json(await getDashboardSections(["logs"]));
+    }
     const data = await getDashboardData();
     return Response.json(data);
   } catch {
