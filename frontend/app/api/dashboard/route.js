@@ -18,6 +18,9 @@ export async function GET(request) {
     if (section === "logs") {
       return Response.json(await getDashboardSections(["logs"]));
     }
+    if (section === "problems") {
+      return Response.json(await getDashboardSections(["problems"]));
+    }
     const data = await getDashboardData();
     return Response.json(data);
   } catch {

@@ -210,12 +210,41 @@ export async function getDashboardData() {
       })).sort((a, b) => a.rank - b.rank),
     })),
     recentLogs,
+    ...(await getProblematicLogs(db)),
   };
 }
 
 // Section-scoped reads for event-driven dashboard updates. Each section runs
 // only its own aggregation(s) and returns the same document shapes as
 // getDashboardData, so a change stream event can refresh only what changed.
+// A successful 200 tops out around 4.2s in the generator; 5xx can reach 8s.
+// 5s therefore separates genuinely slow requests from normal traffic without
+// inventing an error message field (none exists in raw_request_logs).
+export const SLOW_LATENCY_MS = 5000;
+const PROBLEM_LIMIT = 50;
+
+export async function getProblematicLogs(db, limit = PROBLEM_LIMIT) {
+  const rows = await db.collection(COLLECTIONS.raw)
+    .find({
+      $or: [
+        { statusCode: { $exists: true, $ne: 200 } },
+        { latencyMs: { $gte: SLOW_LATENCY_MS } },
+        { is_possible_duplicate: true },
+      ],
+    }, {
+      projection: {
+        _id: 1, requestId: 1, timestamp: 1, tenantId: 1, clientId: 1,
+        endpoint: 1, model: 1, inputTokens: 1, outputTokens: 1,
+        latencyMs: 1, statusCode: 1, estimated_cost_usd: 1,
+        is_possible_duplicate: 1,
+      },
+    })
+    .sort({ timestamp: -1 })
+    .limit(limit)
+    .toArray();
+  return { problematicLogs: rows, slowThresholdMs: SLOW_LATENCY_MS };
+}
+
 export async function getDashboardSections(sections) {
   const wanted = new Set(Array.isArray(sections) ? sections : []);
   if (wanted.size === 0) return {};
@@ -364,6 +393,10 @@ export async function getDashboardSections(sections) {
         })).sort((a, b) => a.rank - b.rank),
       }));
     }
+  }
+
+  if (wanted.has("problems")) {
+    Object.assign(result, await getProblematicLogs(db));
   }
 
   if (wanted.has("logs")) {

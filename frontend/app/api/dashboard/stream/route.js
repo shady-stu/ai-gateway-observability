@@ -38,6 +38,7 @@ export async function GET(request) {
     burstTimer = null;
     if (pending.has("analytics")) send("analytics", { sections: ["traffic", "models", "tenants", "endpoints"] });
     if (pending.has("logs")) send("logs", { sections: ["logs"] });
+    if (pending.has("problems")) send("problems", { sections: ["problems"] });
     pending.clear();
   };
 
@@ -59,6 +60,7 @@ export async function GET(request) {
           schedule("analytics");
         } else if (collection === COLLECTIONS.raw) {
           schedule("logs");
+          schedule("problems");
         }
       });
       watcher.on("error", () => {

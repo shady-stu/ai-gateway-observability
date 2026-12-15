@@ -646,6 +646,7 @@ table.data.table--models { min-width: 1020px; }
 table.data.table--tenants { min-width: 980px; }
 table.data.table--matrix { min-width: 880px; }
 table.data.table--endpoints { min-width: 480px; }
+table.data.table--problems { min-width: 1240px; }
 table.data td.time {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
@@ -707,6 +708,25 @@ table.data td.time {
   color: #f2cd7e;
   font-size: 14px;
 }
+
+.latency-slow {
+  color: var(--warning);
+  font-weight: 650;
+}
+.dash-issue {
+  display: inline-block;
+  margin-inline-end: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.issue-error { color: var(--danger); border-color: var(--danger); background: rgba(248, 81, 73, 0.1); }
+.issue-slow { color: var(--warning); border-color: var(--warning); background: rgba(210, 153, 34, 0.1); }
+.issue-duplicate { color: var(--accent); border-color: var(--accent); background: rgba(47, 129, 247, 0.1); }
+.dash-pagination { margin-top: 14px; }
 
 .empty-note {
   color: var(--muted);

@@ -122,7 +122,11 @@ const StatsGrid = memo(function StatsGrid({ totals, errorRate, errorRateNote }) 
       <div className="stat-card">
         <div className="stat-label">Error rate · last 60 min</div>
         <div className="stat-value">
-          {errorRate == null ? "—" : `${(errorRate * 100).toFixed(1)}%`}
+          {errorRate == null ? "—" : (
+            <Link href="/logs?issue=error&preset=1h" title="Inspect error requests">
+              {(errorRate * 100).toFixed(1)}%
+            </Link>
+          )}
         </div>
         <div className={`stat-sub${errorRate != null && errorRate >= 0.05 ? " stat-sub--warn" : ""}`}>
           {errorRateNote}
@@ -344,7 +348,11 @@ const ModelsPanel = memo(function ModelsPanel({ rows, coverage, sortKey, sortDir
                   <td className="num">{fmtCost(m.cost)}</td>
                   <td className="num">{nf.format(m.errors)}</td>
                   <td className="num">{fmtRate(m.errorRate)}</td>
-                  <td className="num">{fmtMs(m.avgLatency)}</td>
+                  <td className="num">
+                    <Link href={`/logs?issue=slow&model=${encodeURIComponent(m.model)}`} title="Inspect slow requests for this model">
+                      {fmtMs(m.avgLatency)}
+                    </Link>
+                  </td>
                   <td className="num">{fmtMs(m.maxLatency)}</td>
                 </tr>
               ))}
@@ -385,13 +393,21 @@ const TenantsPanel = memo(function TenantsPanel({ rows, sortKey, sortDir, onSort
             <tbody>
               {tenantsRows.map((t) => (
                 <tr key={t.tenant}>
-                  <td>{t.tenant}</td>
+                  <td>
+                    <Link href={`/logs?tenant=${encodeURIComponent(t.tenant)}&preset=1h`} title="Inspect this tenant's requests">
+                      {t.tenant}
+                    </Link>
+                  </td>
                   <td className="num">{nf.format(t.requests)}</td>
                   <td className="num">{nf.format(t.tokens)}</td>
                   <td className="num">{fmtCost(t.cost)}</td>
                   <td className="num">{nf.format(t.errors)}</td>
                   <td className="num">{fmtRate(t.errorRate)}</td>
-                  <td className="num">{fmtMs(t.avgLatency)}</td>
+                  <td className="num">
+                    <Link href={`/logs?issue=slow&tenant=${encodeURIComponent(t.tenant)}`} title="Inspect slow requests for this tenant">
+                      {fmtMs(t.avgLatency)}
+                    </Link>
+                  </td>
                   <td className="num">{fmtMs(t.maxLatency)}</td>
                 </tr>
               ))}
@@ -616,6 +632,204 @@ const LogsPanel = memo(function LogsPanel({ recentLogs, errorsOnly, onFilter }) 
   );
 });
 
+const PROBLEM_PAGE_SIZE = 10;
+// Mirrors PROBLEM_LIMIT in lib/queries.js (server-only module).
+const PROBLEM_LIMIT_LABEL = 50;
+// Mirrors SLOW_LATENCY_MS in lib/queries.js (server-only module).
+const SLOW_FALLBACK_MS = 5000;
+
+function problemKinds(row, threshold) {
+  const kinds = [];
+  if (row.statusCode != null && row.statusCode !== 200) kinds.push("error");
+  if (row.latencyMs != null && row.latencyMs >= threshold) kinds.push("slow");
+  if (row.is_possible_duplicate) kinds.push("duplicate");
+  return kinds;
+}
+
+const ProblemsPanel = memo(function ProblemsPanel({ rows, threshold }) {
+  countRender("problems");
+  const [filter, setFilter] = useState("all");
+  const [sortKey, setSortKey] = useState("timestamp");
+  const [sortDir, setSortDir] = useState("desc");
+  const [page, setPage] = useState(0);
+  const [expandedId, setExpandedId] = useState(null);
+  const list = useMemo(() => (rows ?? []).filter((row) => {
+    const kinds = problemKinds(row, threshold);
+    if (filter === "all") return true;
+    if (filter === "other") return kinds.length === 0;
+    return kinds.includes(filter);
+  }), [rows, threshold, filter]);
+  const sorted = useMemo(() => [...list].sort((a, b) => {
+    const av = a[sortKey] ?? -1;
+    const bv = b[sortKey] ?? -1;
+    const dir = sortDir === "desc" ? -1 : 1;
+    return dir * (av - bv) || String(a.requestId ?? "").localeCompare(String(b.requestId ?? ""));
+  }), [list, sortKey, sortDir]);
+  const pages = Math.max(1, Math.ceil(sorted.length / PROBLEM_PAGE_SIZE));
+  const current = Math.min(page, pages - 1);
+  const visible = sorted.slice(current * PROBLEM_PAGE_SIZE, (current + 1) * PROBLEM_PAGE_SIZE);
+  const counts = useMemo(() => {
+    const out = { all: (rows ?? []).length, error: 0, slow: 0, duplicate: 0 };
+    for (const row of rows ?? []) {
+      for (const kind of problemKinds(row, threshold)) out[kind] += 1;
+    }
+    return out;
+  }, [rows, threshold]);
+
+  return (
+    <section className="panel" aria-labelledby="problems-title">
+      <div className="dash-panel-head">
+        <h2 id="problems-title">Problematic requests</h2>
+        <div className="dash-controls" role="group" aria-label="Filter problematic requests">
+          {[
+            ["all", `All ${counts.all}`],
+            ["error", `Errors ${counts.error}`],
+            ["slow", `Slow ${counts.slow}`],
+            ["duplicate", `Duplicates ${counts.duplicate}`],
+          ].map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              className="btn"
+              aria-pressed={filter === value}
+              onClick={() => { setFilter(value); setPage(0); }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="panel-sub">
+        Individual records from raw_request_logs: non-200 status, latency ≥ {fmtMs(threshold)} ms,
+        or a possible duplicate. No error-message field is stored in the source documents.
+        Up to {PROBLEM_LIMIT_LABEL} most recent matches are kept.
+      </p>
+      {sorted.length === 0 ? (
+        <p className="empty-note">No problematic requests in the loaded records.</p>
+      ) : (
+        <>
+          <p className="table-hint">On narrow screens, scroll this table sideways to see all columns.</p>
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Problematic requests table, scrollable sideways on small screens">
+            <table className="data table--problems" aria-labelledby="problems-title">
+              <thead>
+                <tr>
+                  <th scope="col" className="num">
+                    <button type="button" className="dash-sort" onClick={() => {
+                      if (sortKey === "timestamp") setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+                      else { setSortKey("timestamp"); setSortDir("desc"); }
+                    }}>
+                      Timestamp (UTC){sortKey === "timestamp" ? (sortDir === "desc" ? " ↓" : " ↑") : ""}
+                    </button>
+                  </th>
+                  <th scope="col">Request ID</th>
+                  <th scope="col">Tenant</th>
+                  <th scope="col">Endpoint</th>
+                  <th scope="col">Model</th>
+                  <th scope="col">HTTP status</th>
+                  <th scope="col" className="num">
+                    <button type="button" className="dash-sort" onClick={() => {
+                      if (sortKey === "latencyMs") setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+                      else { setSortKey("latencyMs"); setSortDir("desc"); }
+                    }}>
+                      Latency{sortKey === "latencyMs" ? (sortDir === "desc" ? " ↓" : " ↑") : ""}
+                    </button>
+                  </th>
+                  <th scope="col">Issue</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visible.map((r) => {
+                  const open = expandedId === r._id;
+                  const detailId = `problem-detail-${String(r._id).replace(/[^a-zA-Z0-9_-]/g, "")}`;
+                  const kinds = problemKinds(r, threshold);
+                  const slow = kinds.includes("slow");
+                  return (
+                    <Fragment key={r._id}>
+                      <tr>
+                        <td className="time">
+                          <button
+                            type="button"
+                            className="dash-sort"
+                            aria-expanded={open}
+                            aria-controls={detailId}
+                            aria-label={`${open ? "Hide" : "Show"} details for request ${shortId(r.requestId ?? r._id)} at ${fmtTime(r.timestamp)} UTC`}
+                            onClick={() => setExpandedId(open ? null : r._id)}
+                          >
+                            <span aria-hidden="true">{open ? "−" : "+"} </span>
+                            {fmtTime(r.timestamp)}
+                          </button>
+                        </td>
+                        <td className="mono">{shortId(r.requestId ?? r._id)}</td>
+                        <td>{r.tenantId ?? "—"}</td>
+                        <td className="mono">{r.endpoint ?? "—"}</td>
+                        <td className="mono">{r.model ?? "—"}</td>
+                        <td>
+                          {r.statusCode == null ? "—" : (
+                            <span className={chipClass(r.statusCode)}>{r.statusCode}</span>
+                          )}
+                        </td>
+                        <td className={`num${slow ? " latency-slow" : ""}`}>
+                          {r.latencyMs == null ? "—" : `${fmtNumber(r.latencyMs)} ms`}
+                        </td>
+                        <td>
+                          {kinds.length === 0 ? "—" : kinds.map((kind) => (
+                            <span key={kind} className={`dash-issue issue-${kind}`}>
+                              {kind === "error" ? `HTTP ${r.statusCode ?? "error"}` : kind === "slow" ? "slow" : "possible duplicate"}
+                            </span>
+                          ))}
+                        </td>
+                      </tr>
+                      {open && (
+                        <tr className="dash-log-detail" id={detailId}>
+                          <td colSpan={8}>
+                            <dl className="dash-freshness">
+                              <div><dt>Request ID</dt><dd className="mono">{r.requestId ?? "—"}</dd></div>
+                              <div><dt>Timestamp (UTC)</dt><dd>{fmtTime(r.timestamp)}</dd></div>
+                              <div><dt>Tenant</dt><dd>{r.tenantId ?? "—"}</dd></div>
+                              <div><dt>Client ID</dt><dd className="mono">{r.clientId ?? "—"}</dd></div>
+                              <div><dt>Endpoint</dt><dd className="mono">{r.endpoint ?? "—"}</dd></div>
+                              <div><dt>Model</dt><dd className="mono">{r.model ?? "—"}</dd></div>
+                              <div><dt>HTTP status</dt><dd>{r.statusCode ?? "—"}</dd></div>
+                              <div><dt>Latency</dt><dd>{r.latencyMs == null ? "—" : `${fmtNumber(r.latencyMs)} ms`}</dd></div>
+                              <div><dt>Input tokens</dt><dd>{fmtNumber(r.inputTokens)}</dd></div>
+                              <div><dt>Output tokens</dt><dd>{fmtNumber(r.outputTokens)}</dd></div>
+                              <div><dt>Est. cost</dt><dd>{fmtCost(r.estimated_cost_usd, 4)}</dd></div>
+                              <div><dt>Possible duplicate</dt><dd>{r.is_possible_duplicate ? "yes" : "no"}</dd></div>
+                            </dl>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="dash-controls dash-pagination">
+            <button
+              type="button"
+              className="btn"
+              disabled={current === 0}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+            >
+              Previous
+            </button>
+            <span className="table-sub">Page {current + 1} of {pages}</span>
+            <button
+              type="button"
+              className="btn"
+              disabled={current >= pages - 1}
+              onClick={() => setPage((p) => Math.min(pages - 1, p + 1))}
+            >
+              Next
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+});
+
 export default function DashboardClient({ email }) {
   const router = useRouter();
   const [traffic, setTraffic] = useState(null);
@@ -623,6 +837,7 @@ export default function DashboardClient({ email }) {
   const [tenants, setTenants] = useState(null);
   const [endpoints, setEndpoints] = useState(null);
   const [logs, setLogs] = useState(null);
+  const [problems, setProblems] = useState(null);
   const [fetchedAt, setFetchedAt] = useState(null);
   const [error, setError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -654,6 +869,7 @@ export default function DashboardClient({ email }) {
     setTenants({ tenants: json.tenants });
     setEndpoints({ endpointWindows: json.endpointWindows, asOf: Date.now() });
     setLogs({ recentLogs: json.recentLogs });
+    setProblems({ problematicLogs: json.problematicLogs, slowThresholdMs: json.slowThresholdMs });
     setFetchedAt(new Date());
     countRender("full-load");
   }, []);
@@ -699,6 +915,8 @@ export default function DashboardClient({ email }) {
         setEndpoints({ endpointWindows: json.endpointWindows, asOf: Date.now() });
       } else if (section === "logs") {
         setLogs({ recentLogs: json.recentLogs });
+      } else if (section === "problems") {
+        setProblems({ problematicLogs: json.problematicLogs, slowThresholdMs: json.slowThresholdMs });
       }
       setFetchedAt(new Date());
       setError(null);
@@ -731,6 +949,7 @@ export default function DashboardClient({ email }) {
     };
     source.addEventListener("analytics", () => schedule("analytics"));
     source.addEventListener("logs", () => schedule("logs"));
+    source.addEventListener("problems", () => schedule("problems"));
     const onVisible = () => {
       if (!document.hidden && !pausedRef.current) fetchSection("analytics");
     };
@@ -789,6 +1008,7 @@ export default function DashboardClient({ email }) {
       queued.current.clear();
       fetchSection("analytics");
       fetchSection("logs");
+      fetchSection("problems");
     }
   }
 
@@ -892,6 +1112,9 @@ export default function DashboardClient({ email }) {
             </Link>
             <Link href="/dashboard" aria-current="page" style={{ alignSelf: "center" }}>
               Dashboard
+            </Link>
+            <Link href="/logs" style={{ alignSelf: "center" }}>
+              Logs
             </Link>
             <span className="mono account-label">
               {email}
@@ -1009,6 +1232,7 @@ export default function DashboardClient({ email }) {
               <a href="#tenants-title">Tenant usage</a>
               <a href="#endpoints-title">Top endpoints</a>
               <a href="#logs-title">Request logs</a>
+              <a href="#problems-title">Problematic requests</a>
             </nav>
             {traffic && !traffic.hasData && (
               <p className="empty-note">
@@ -1056,6 +1280,10 @@ export default function DashboardClient({ email }) {
               recentLogs={logs?.recentLogs}
               errorsOnly={errorsOnly}
               onFilter={setErrorsFilter}
+            />
+            <ProblemsPanel
+              rows={problems?.problematicLogs}
+              threshold={problems?.slowThresholdMs ?? SLOW_FALLBACK_MS}
             />
           </>
         )}
