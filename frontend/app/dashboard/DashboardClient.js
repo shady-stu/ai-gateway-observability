@@ -830,6 +830,31 @@ const ProblemsPanel = memo(function ProblemsPanel({ rows, threshold }) {
   );
 });
 
+// Isolated UI control: local scroll visibility only, no dashboard data or requests.
+function BackToTop() {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const update = () => setVisible(window.scrollY > 600);
+    update();
+    window.addEventListener("scroll", update, { passive: true });
+    return () => window.removeEventListener("scroll", update);
+  }, []);
+  if (!visible) return null;
+  return (
+    <button
+      type="button"
+      className="btn back-to-top"
+      aria-label="Back to top"
+      onClick={() => {
+        document.getElementById("main-content")?.focus({ preventScroll: true });
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }}
+    >
+      ↑ Top
+    </button>
+  );
+}
+
 export default function DashboardClient({ email }) {
   const router = useRouter();
   const [traffic, setTraffic] = useState(null);
@@ -859,6 +884,7 @@ export default function DashboardClient({ email }) {
   const queued = useRef(new Set());
   const coalesceTimer = useRef(null);
   const eventSourceRef = useRef(null);
+  const jumpsRef = useRef(null);
 
   const applyFull = useCallback((json) => {
     setTraffic({
@@ -1033,6 +1059,79 @@ export default function DashboardClient({ email }) {
     .reduce((latest, value) => (latest == null || value > latest ? value : latest), null);
   const signalAge = signalMs != null ? now - signalMs : null;
   const loaded = traffic !== null || logs !== null;
+
+  // Navigation presentation only: an IntersectionObserver marks the visible
+  // section and keeps the active link visible in the horizontal strip.
+  useEffect(() => {
+    const nav = jumpsRef.current;
+    if (!nav || !loaded) return undefined;
+    const links = [...nav.querySelectorAll('a[href^="#"]')];
+    const ids = links.map((link) => link.getAttribute("href").slice(1));
+    const header = nav.closest("main")?.previousElementSibling;
+    const panels = ids.map((id) => document.getElementById(id)?.closest("section"));
+    let observer;
+    let activeId;
+    let syncActive;
+    let frame;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => { frame = null; syncActive?.(); });
+    };
+
+    const activate = (id) => {
+      if (id === activeId) return;
+      activeId = id;
+      let activeLink = null;
+      links.forEach((link) => {
+        const match = link.getAttribute("href") === `#${id}`;
+        if (match) {
+          link.setAttribute("aria-current", "true");
+          activeLink = link;
+        } else {
+          link.removeAttribute("aria-current");
+        }
+      });
+      if (activeLink && nav.scrollWidth > nav.clientWidth) {
+        const strip = nav.getBoundingClientRect();
+        const item = activeLink.getBoundingClientRect();
+        if (item.left < strip.left) nav.scrollLeft += item.left - strip.left;
+        else if (item.right > strip.right) nav.scrollLeft += item.right - strip.right;
+      }
+    };
+
+    const build = () => {
+      observer?.disconnect();
+      const headerHeight = header?.offsetHeight ?? 61;
+      const navHeight = nav.offsetHeight;
+      nav.parentElement.style.setProperty("--dash-nav-top", `${headerHeight}px`);
+      nav.parentElement.style.setProperty("--dash-nav-height", `${navHeight}px`);
+      // A narrow activation band below both sticky rows. When the band is in
+      // a gap, retain the preceding panel rather than toggling the indicator.
+      const line = Math.min(headerHeight + navHeight + 16, window.innerHeight - 2);
+      syncActive = () => activate(ids.findLast((_, i) =>
+        panels[i] && panels[i].getBoundingClientRect().top <= line + 2));
+      observer = new IntersectionObserver(syncActive, {
+        rootMargin: `-${line}px 0px -${window.innerHeight - line - 2}px 0px`,
+        threshold: 0,
+      });
+      panels.forEach((panel) => { if (panel) observer.observe(panel); });
+      syncActive();
+    };
+
+    build();
+    window.addEventListener("scrollend", onScroll, { passive: true });
+    const sizes = new ResizeObserver(build);
+    if (header) sizes.observe(header);
+    sizes.observe(nav);
+    window.addEventListener("resize", build);
+    return () => {
+      sizes.disconnect();
+      observer?.disconnect();
+      window.removeEventListener("scrollend", onScroll);
+      if (frame) cancelAnimationFrame(frame);
+      window.removeEventListener("resize", build);
+    };
+  }, [loaded]);
   const pipelineState = !loaded
     ? (error ? "unavailable" : "loading")
     : error
@@ -1226,7 +1325,17 @@ export default function DashboardClient({ email }) {
 
         {loaded && (
           <>
-            <nav className="dash-jumps" aria-label="Dashboard sections">
+            <nav className="dash-jumps" aria-label="Dashboard sections" ref={jumpsRef} onClick={(event) => {
+              if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              const hash = event.target.closest('a[href^="#"]')?.hash;
+              const heading = hash && document.getElementById(hash.slice(1));
+              if (!heading) return;
+              event.preventDefault();
+              if (window.location.hash !== hash) window.history.pushState(null, "", hash);
+              heading.setAttribute("tabindex", "-1");
+              heading.focus({ preventScroll: true });
+              heading.scrollIntoView({ behavior: "instant", block: "start" });
+            }}>
               <a href="#series-title">Traffic</a>
               <a href="#models-title">Model usage</a>
               <a href="#tenants-title">Tenant usage</a>
@@ -1287,6 +1396,7 @@ export default function DashboardClient({ email }) {
             />
           </>
         )}
+        <BackToTop />
       </main>
     </>
   );
